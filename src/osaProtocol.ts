@@ -3,7 +3,7 @@
 // (reassess question, replying to a message) call `orchestration send|reply`.
 import type { ReviewBucket, RawAgentState } from './protocol'
 
-export const PLUGIN_VERSION = '0.2.2'
+export const PLUGIN_VERSION = '0.2.3'
 export const SUPPORTED_SCHEMA_VERSION = 1
 export const PLUGIN_ENGINES = '>=1.4.248'
 export const MIN_ORCA_VERSION = '1.4.248'
@@ -285,6 +285,10 @@ export interface RunBoardSnapshot {
   refreshedAt: number
   currentWorkspace?: string
   currentProject?: string
+  /** Local runcard ids manually confirmed while their fingerprint is unchanged. */
+  confirmedIds?: string[]
+  /** Local runcard ids archived by explicit Clean while their fingerprint is unchanged. */
+  dismissedIds?: string[]
 }
 
 export function emptyRunStats(): RunStats {

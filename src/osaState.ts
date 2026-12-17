@@ -968,6 +968,8 @@ export interface RunRow {
   reviewDate?: string
   canReassess: boolean
   unread: boolean
+  /** Locally confirmed or replied; kept out of attention/working and shown only in history. */
+  confirmed?: boolean
   spec: string
   result: string
   run: RunView
@@ -985,6 +987,8 @@ export function buildRunRows(
   const today = localDateString(now instanceof Date ? now : new Date(now))
   const nowMs = now instanceof Date ? now.getTime() : now
   const historyCutoff = historyMaxAgeMs > 0 ? nowMs - historyMaxAgeMs : Number.NEGATIVE_INFINITY
+  const confirmedIds = new Set(snapshot.confirmedIds || [])
+  const dismissedIds = new Set(snapshot.dismissedIds || [])
   const isStale = (updatedAt: string): boolean => {
     const ms = timestampMs(updatedAt)
     return ms > 0 && ms < historyCutoff
@@ -993,6 +997,9 @@ export function buildRunRows(
   for (const run of snapshot.runs) {
     const runHasLiveWorker = run.workers.some((candidate) => candidate.liveness === 'live')
     for (const task of run.tasks) {
+      const rowId = runTaskCardId(run.host, run.runId, task.id)
+      if (dismissedIds.has(rowId)) continue
+      const confirmed = confirmedIds.has(rowId)
       const worker =
         task.worker ||
         run.workers.find((candidate) => task.dispatchId && candidate.dispatchId === task.dispatchId) ||
@@ -1029,13 +1036,15 @@ export function buildRunRows(
           lost ||
           (!activeTask && isStale(normalizedTask.updatedAt || run.updatedAt)))
       const actionable = baseActionable && !historical
-      const section: RunRow['section'] = historical
+      const section: RunRow['section'] = confirmed
         ? 'history'
-        : actionable
-          ? 'attention'
-          : terminal || ticketStatus === 'completed'
-            ? 'history'
-            : 'working'
+        : historical
+          ? 'history'
+          : actionable
+            ? 'attention'
+            : terminal || ticketStatus === 'completed'
+              ? 'history'
+              : 'working'
       const messages = run.messages.filter(
         (message) =>
           (message.taskId && message.taskId === task.id) ||
@@ -1044,7 +1053,7 @@ export function buildRunRows(
       )
       rows.push({
         key: `${run.host}:${run.runId}:${task.id}`,
-        id: runTaskCardId(run.host, run.runId, task.id),
+        id: rowId,
         host: run.host,
         hostName: run.hostName,
         runId: run.runId,
@@ -1070,6 +1079,7 @@ export function buildRunRows(
         ...(normalizedTask.reviewDate ? { reviewDate: normalizedTask.reviewDate } : {}),
         canReassess: Boolean(run.canReassess ?? run.handle),
         unread: false,
+        ...(confirmed ? { confirmed: true } : {}),
         spec: task.spec,
         result: task.result,
         run,
@@ -1084,6 +1094,9 @@ export function buildRunRows(
       const runHandle = `run:${run.runId}`
       const addressedToRun = message.to === runHandle || (!!run.handle && message.to === run.handle.trim())
       if (!addressedToRun || (type !== 'question' && type !== 'escalation')) continue
+      const rowId = runMessageCardId(run.host, run.runId, message.id)
+      if (dismissedIds.has(rowId)) continue
+      const confirmed = confirmedIds.has(rowId)
       const evaluation = evaluateMessage(message, { run })
       const task =
         run.tasks.find((candidate) => message.taskId && candidate.id === message.taskId) ||
@@ -1095,7 +1108,7 @@ export function buildRunRows(
       const historical = !runHasLiveWorker && isStale(message.createdAt || run.updatedAt)
       rows.push({
         key: `${run.host}:${run.runId}:msg:${message.id}`,
-        id: runMessageCardId(run.host, run.runId, message.id),
+        id: rowId,
         host: run.host,
         hostName: run.hostName,
         runId: run.runId,
@@ -1107,7 +1120,7 @@ export function buildRunRows(
         title: message.subject || (evaluation.actionable ? '等待你回复' : '已处理消息'),
         status: message.type,
         ticketStatus: 'unanswered',
-        section: evaluation.actionable && !historical ? 'attention' : 'history',
+        section: !confirmed && evaluation.actionable && !historical ? 'attention' : 'history',
         agent: loc.agent,
         workspace: loc.workspace,
         workspaceName: loc.workspaceName,
@@ -1121,6 +1134,7 @@ export function buildRunRows(
         dependencies: task?.dependencies || [],
         canReassess: Boolean(run.canReassess ?? run.handle),
         unread: message.unread,
+        ...(confirmed ? { confirmed: true } : {}),
         spec: task?.spec || run.objective || '',
         result: task?.result || '',
         run,
@@ -1148,7 +1162,12 @@ export function runRowMatches(row: RunRow, filter: RunFilter): boolean {
   if (filter.project && filter.project !== '__all__' && row.project !== filter.project) return false
   if (filter.agent && filter.agent !== '__all__' && row.agent !== filter.agent) return false
   if (filter.status && filter.status !== '__all__') {
-    if (filter.status === 'urgent') {
+    if (filter.status === 'attention') {
+      if (row.section !== 'attention') return false
+    } else if (filter.status === 'active') {
+      if (row.section === 'history') return false
+      if (!ACTIVE_TASK_STATUSES.has(row.ticketStatus)) return false
+    } else if (filter.status === 'urgent') {
       if (row.section === 'history') return false
       if (!['blocked', 'failed', 'overdue-pending'].includes(row.ticketStatus)) return false
     } else if (row.ticketStatus !== filter.status) {

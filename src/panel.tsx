@@ -29,6 +29,7 @@ import {
 import type { BoardSnapshot, ReviewCard, WorkspaceScopeSetting } from './protocol'
 import { CACHE_VERSION, migrateCache } from './osaCache'
 import {
+  ACTIVE_TASK_STATUSES,
   emptyRunBoardSnapshot,
   type DoctorReport,
   type MessageView,
@@ -99,6 +100,8 @@ const runDoctorReport = atom<DoctorReport | null>(null)
 const runDoctorError = atom<string>('')
 type QuickView = 'all' | 'review' | 'urgent' | 'run-pending' | 'working'
 const quickView = atom<QuickView>('all')
+type RunBadgeKey = 'attention' | 'run' | 'blocked' | 'failed' | 'overdue-pending' | 'completed' | 'active'
+const runBadge = atom<RunBadgeKey | null>(null)
 const runSectionOpen = atom<boolean>(false)
 const runCleanBusy = atom<boolean>(false)
 
@@ -282,6 +285,7 @@ function applyQuickView(view: QuickView): void {
   const current = read(quickView)
   const next: QuickView = current === view ? 'all' : view
   set(quickView, next)
+  set(runBadge, null)
   if (next === 'urgent') {
     set(runSectionOpen, true)
     set(runStatus, 'urgent')
@@ -295,6 +299,51 @@ function applyQuickView(view: QuickView): void {
   } else {
     if (current === 'urgent' || current === 'run-pending') set(runStatus, ALL)
     set(runSectionOpen, false)
+  }
+}
+
+function badgeKeyForRunStatus(value: string): RunBadgeKey | null {
+  switch (value) {
+    case 'attention':
+    case 'blocked':
+    case 'failed':
+    case 'overdue-pending':
+    case 'active':
+    case 'completed':
+      return value
+    default:
+      return null
+  }
+}
+
+function restoreRunFilter(): void {
+  set(quickView, 'all')
+  set(runBadge, null)
+  set(runStatus, ALL)
+  if (!(read(board)?.settings.showCompleted ?? false)) set(runShowHistory, false)
+}
+
+function applyRunBadge(key: RunBadgeKey): void {
+  if (read(runBadge) === key) {
+    restoreRunFilter()
+    return
+  }
+  set(quickView, 'all')
+  set(runSectionOpen, true)
+  set(runBadge, key)
+  set(notice, null)
+  if (key === 'attention' || key === 'blocked' || key === 'failed' || key === 'overdue-pending' || key === 'active') {
+    set(runStatus, key)
+    set(runShowHistory, false)
+  } else if (key === 'completed') {
+    set(runStatus, 'completed')
+    set(runShowHistory, true)
+    void fetchRuns(true, undefined, true)
+  } else {
+    set(runStatus, ALL)
+    set(runGroup, 'run')
+    set(runShowHistory, true)
+    void fetchRuns(true, undefined, true)
   }
 }
 
@@ -317,7 +366,7 @@ async function handleClean(): Promise<void> {
         tone: cleaned > 0 ? 'success' : 'neutral',
         text: res?.message || (cleaned > 0 ? `已清理 ${cleaned} 项` : '没有可清理的项')
       })
-      void fetchRuns(false)
+      await fetchRuns(false)
     }
   } catch (err) {
     set(notice, { tone: 'danger', text: `清理失败：${errorText(err)}` })
@@ -333,7 +382,7 @@ async function handleComplete(id: string): Promise<void> {
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
       set(notice, null)
-      void fetchRuns(false)
+      await fetchRuns(false)
     } else {
       set(notice, { tone: 'danger', text: res.message || '确认完成失败' })
     }
@@ -351,7 +400,7 @@ async function handleReopen(id: string): Promise<void> {
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
       set(notice, null)
-      void fetchRuns(false)
+      await fetchRuns(false)
     } else {
       set(notice, { tone: 'danger', text: res.message || '移回待审失败' })
     }
@@ -419,7 +468,7 @@ async function handleSendReply(card: ReviewCard): Promise<void> {
       set(replyingId, null)
       set(replyDraft, '')
       set(notice, null)
-      if (card.source && card.source !== 'session') void fetchRuns(false)
+      if (card.source && card.source !== 'session') await fetchRuns(false)
     } else {
       set(notice, { tone: 'danger', text: res.message || '发送回复失败' })
     }
@@ -532,7 +581,7 @@ async function handleRunAction(
       if (kind === 'reply') {
         set(runReplyKey, null)
         set(runReplyDraft, '')
-        void fetchRuns(false)
+        await fetchRuns(false)
       }
     } else {
       set(notice, { tone: 'danger', text: res.message || '操作失败' })
@@ -599,6 +648,7 @@ function isRunTicketCard(card: ReviewCard): boolean {
 
 export function setup(ctx: PanelContext): void {
   set(quickView, 'all')
+  set(runBadge, null)
   set(runSectionOpen, false)
   set(runStatus, ALL)
   set(runShowHistory, false)
@@ -1249,7 +1299,11 @@ function runRowView(row: RunRow) {
   const expanded = Boolean(read(runExpanded)[selection.key])
   const isReplying = read(runReplyKey) === selection.key
   const draft = read(runReplyDraft)
-  const ticket = row.lost ? { text: '已失联', tone: 'neutral' as const } : runTicketLabel(row.ticketStatus)
+  const ticket = row.confirmed
+    ? { text: '已确认', tone: 'success' as const }
+    : row.lost
+      ? { text: '已失联', tone: 'neutral' as const }
+      : runTicketLabel(row.ticketStatus)
   const kindLabel = row.kind === 'task' ? '工单' : row.kind === 'message' ? '消息' : 'Run'
   const updatedMs = Date.parse(row.updatedAt || '')
   const canReply = row.kind === 'message' && row.section !== 'history'
@@ -1451,6 +1505,8 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   const doctor = read(runDoctorReport)
   const doctorError = read(runDoctorError)
   const quick = read(quickView)
+  const cleaning = read(runCleanBusy)
+  const badgeFilter = read(runBadge)
   const includeHistory =
     (data.settings.showCompleted || read(runShowHistory)) && quick !== 'urgent' && quick !== 'run-pending'
 
@@ -1458,6 +1514,16 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   const rows = buildRunRows(effective, Date.now())
   const historyCount = rows.filter((row) => row.section === 'history').length
   const attentionCount = rows.filter((row) => row.section === 'attention').length
+  const blockedCount = rows.filter((row) => row.section !== 'history' && row.ticketStatus === 'blocked').length
+  const failedCount = rows.filter((row) => row.section !== 'history' && row.ticketStatus === 'failed').length
+  const overdueCount = rows.filter(
+    (row) => row.section !== 'history' && row.ticketStatus === 'overdue-pending'
+  ).length
+  const completedCount = rows.filter((row) => row.ticketStatus === 'completed').length
+  const activeCount = rows.filter(
+    (row) => row.section !== 'history' && ACTIVE_TASK_STATUSES.has(row.ticketStatus)
+  ).length
+  const runCount = effective.stats.totalRuns
   const filteredRows = rows.filter((row) =>
     runRowMatches(row, {
       host: selectedHost,
@@ -1506,11 +1572,13 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   ]
   const statusOptions = [
     { value: ALL, label: '全部状态' },
+    { value: 'attention', label: '待处理' },
     { value: 'urgent', label: '紧急（阻塞/失败/到期）' },
     { value: 'blocked', label: '阻塞' },
     { value: 'failed', label: '失败' },
     { value: 'overdue-pending', label: '到期复查' },
     { value: 'unanswered', label: '待回复' },
+    { value: 'active', label: '活动（待派发/就绪/已派发）' },
     { value: 'ready', label: '就绪' },
     { value: 'pending', label: '待复查' },
     { value: 'dispatched', label: '已派发' },
@@ -1551,25 +1619,103 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
       <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="xs" align="center" wrap>
           <Heading level={3}>Run / 工单</Heading>
-          {attentionCount > 0 ? <Badge tone="danger">待处理 {attentionCount}</Badge> : null}
-          <Badge tone="neutral">Run {effective.stats.totalRuns}</Badge>
-          {effective.stats.blockedTasks > 0 ? (
-            <Badge tone="danger">阻塞 {effective.stats.blockedTasks}</Badge>
+          {attentionCount > 0 ? (
+            <Button
+              size="xs"
+              tone="danger"
+              variant={badgeFilter === 'attention' ? 'solid' : 'outline'}
+              tooltip="只显示当前待处理 Run / 工单（排除历史）"
+              onPress={() => applyRunBadge('attention')}
+            >
+              待处理 {attentionCount}
+            </Button>
           ) : null}
-          {effective.stats.failedTasks > 0 ? (
-            <Badge tone="danger">失败 {effective.stats.failedTasks}</Badge>
+          <Button
+            size="xs"
+            tone="neutral"
+            variant={badgeFilter === 'run' ? 'solid' : 'outline'}
+            tooltip="显示全部 Run / 工单：清空状态筛选、展开历史并按 Run 分组"
+            onPress={() => applyRunBadge('run')}
+          >
+            Run {runCount}
+          </Button>
+          {blockedCount > 0 ? (
+            <Button
+              size="xs"
+              tone="danger"
+              variant={badgeFilter === 'blocked' ? 'solid' : 'outline'}
+              tooltip="只显示阻塞中的 Run / 工单"
+              onPress={() => applyRunBadge('blocked')}
+            >
+              阻塞 {blockedCount}
+            </Button>
           ) : null}
-          {effective.stats.overduePendingTasks > 0 ? (
-            <Badge tone="danger">到期复查 {effective.stats.overduePendingTasks}</Badge>
+          {failedCount > 0 ? (
+            <Button
+              size="xs"
+              tone="danger"
+              variant={badgeFilter === 'failed' ? 'solid' : 'outline'}
+              tooltip="只显示失败的 Run / 工单"
+              onPress={() => applyRunBadge('failed')}
+            >
+              失败 {failedCount}
+            </Button>
           ) : null}
-          {effective.stats.completedTasks > 0 ? (
-            <Badge tone="success">已完成 {effective.stats.completedTasks}</Badge>
+          {overdueCount > 0 ? (
+            <Button
+              size="xs"
+              tone="danger"
+              variant={badgeFilter === 'overdue-pending' ? 'solid' : 'outline'}
+              tooltip="只显示已到期待复查的 Run / 工单"
+              onPress={() => applyRunBadge('overdue-pending')}
+            >
+              到期复查 {overdueCount}
+            </Button>
           ) : null}
-          {effective.stats.activeTasks > 0 ? (
-            <Badge tone="accent">活动 {effective.stats.activeTasks}</Badge>
+          {completedCount > 0 ? (
+            <Button
+              size="xs"
+              tone="success"
+              variant={badgeFilter === 'completed' ? 'solid' : 'outline'}
+              tooltip="展开历史并只显示已完成工单"
+              onPress={() => applyRunBadge('completed')}
+            >
+              已完成 {completedCount}
+            </Button>
+          ) : null}
+          {activeCount > 0 ? (
+            <Button
+              size="xs"
+              tone="accent"
+              variant={badgeFilter === 'active' ? 'solid' : 'outline'}
+              tooltip="只显示活动状态（待派发 / 就绪 / 已派发）的工单"
+              onPress={() => applyRunBadge('active')}
+            >
+              活动 {activeCount}
+            </Button>
+          ) : null}
+          {badgeFilter ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              tooltip="清除 Run / 工单徽章筛选并恢复全部"
+              onPress={() => restoreRunFilter()}
+            >
+              清除筛选
+            </Button>
           ) : null}
         </Row>
         <Row gap="xs" align="center" wrap>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="delete"
+            disabled={cleaning}
+            tooltip="清理历史与失联工单（不影响进行中、宽限期内任务、Bot 与会话）"
+            onPress={() => void handleClean()}
+          >
+            {cleaning ? '清理中…' : '清理'}
+          </Button>
           {data.settings.showCompleted ? (
             <Badge tone="neutral">已显示历史</Badge>
           ) : (
@@ -1579,7 +1725,12 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
               onPress={() => {
                 const next = !read(runShowHistory)
                 set(runShowHistory, next)
-                if (next) void fetchRuns(true, undefined, true)
+                if (next) {
+                  void fetchRuns(true, undefined, true)
+                } else {
+                  if (read(runStatus) === 'completed') set(runStatus, ALL)
+                  if (read(runBadge) === 'run' || read(runBadge) === 'completed') set(runBadge, null)
+                }
               }}
             >
               {includeHistory ? '隐藏历史' : `显示历史${historyCount > 0 ? `（${historyCount}）` : ''}`}
@@ -1755,7 +1906,10 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
             labelHidden
             value={selectedStatus}
             options={statusOptions}
-            onChange={(value) => set(runStatus, value)}
+            onChange={(value) => {
+              set(runStatus, value)
+              set(runBadge, badgeKeyForRunStatus(value))
+            }}
           />
         </Box>
         <Box grow minWidth={0}>
@@ -1764,14 +1918,17 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
             labelHidden
             value={groupMode}
             options={groupOptions}
-            onChange={(value) => set(runGroup, value as RunGroupMode)}
+            onChange={(value) => {
+              set(runGroup, value as RunGroupMode)
+              if (value !== 'run' && read(runBadge) === 'run') set(runBadge, null)
+            }}
           />
         </Box>
       </Row>
 
-      {effective.stats.completedTasks > 0 ? (
+      {completedCount > 0 ? (
         <Text size="xs" muted>
-          已完成统计：{effective.stats.completedTasks} 项
+          已完成统计：{completedCount} 项
           {completedGroups.length > 0
             ? `（${completedGroups
                 .slice(0, 6)

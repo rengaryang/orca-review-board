@@ -72,6 +72,7 @@ import {
   reconcileRunCards,
   reopenRunCard,
   runMessageCardId,
+  runTaskCardId,
   summarizeScanItems
 } from './osaState'
 import { cachePreview, migrateCache } from './osaCache'
@@ -569,6 +570,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             now: Date.now(),
             bootstrapped: true
           }).cards
+          latestRunCache = withRunLocalState(cached)
         }
         const scanRaw = await orca.storage.get(SCAN_KEY)
         if (scanRaw && typeof scanRaw === 'object') scanRecord = scanRaw as unknown as StoredScanRecord
@@ -589,6 +591,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
     await runStatePromise
+  }
+
+  function withRunLocalState(snapshot: RunBoardSnapshot): RunBoardSnapshot {
+    const descriptorById = new Map(lastRunDescriptors.map((descriptor) => [descriptor.id, descriptor]))
+    const confirmedIds: string[] = []
+    const dismissedIds: string[] = []
+    const seen = new Set<string>()
+    const consider = (id: string): void => {
+      if (seen.has(id)) return
+      seen.add(id)
+      const descriptor = descriptorById.get(id)
+      const record = runStore.records[id]
+      if (!descriptor || !record) return
+      if (record.fingerprint && record.fingerprint !== descriptor.fingerprint) return
+      if (record.dismissedAt) dismissedIds.push(id)
+      else if (record.manualConfirmed && record.bucket === 'done') confirmedIds.push(id)
+    }
+    for (const run of snapshot.runs) {
+      for (const task of run.tasks) consider(runTaskCardId(run.host, run.runId, task.id))
+      for (const message of run.messages) consider(runMessageCardId(run.host, run.runId, message.id))
+    }
+    return { ...snapshot, confirmedIds, dismissedIds }
   }
 
   async function loadStore(): Promise<PersistedReviewStore> {
@@ -986,7 +1010,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           .map((card) => card.runId!)
       )
     ]
-    const cached = cachePreview(data.snapshot, priority)
+    const cached = withRunLocalState(cachePreview(data.snapshot, priority))
     latestRunSnapshot = data.snapshot
     latestRunCache = cached
     try {
@@ -2000,6 +2024,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           ? { ...card, bucket: 'done', needsDecision: false, reviewSinceAt: null, completedAt: now }
           : card
       )
+      latestRunCache = withRunLocalState(latestRunCache)
       return {
         ok: true as const,
         message: '已回复消息，卡片已归档',
@@ -2058,9 +2083,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (query || scopedPriority.length > 0) {
       const base = latestRunSnapshot.runs.length > 0 ? latestRunSnapshot : latestRunCache
       const filtered = query ? filterRunSnapshotForQuery(base, query) : base
-      return cachePreview(filtered, scopedPriority)
+      return withRunLocalState(cachePreview(filtered, scopedPriority))
     }
-    return latestRunCache
+    return withRunLocalState(latestRunCache)
   })
 
   orca.panels.handle('runs.detail', async (input) => {
@@ -2136,6 +2161,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const reconciled = reconcileRunCards(runStore, descriptors, { now, bootstrapped: true })
       runStore = reconciled.store
       lastRunCards = reconciled.cards
+      latestRunCache = withRunLocalState(latestRunCache)
       try {
         await persistRunStore()
       } catch (err) {
@@ -2188,6 +2214,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             ? { ...card, bucket: 'done', needsDecision: false, reviewSinceAt: null, completedAt: now }
             : card
         )
+        latestRunCache = withRunLocalState(latestRunCache)
         return {
           ok: true as const,
           message: '已确认完成',
@@ -2246,6 +2273,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               }
             : card
         )
+        latestRunCache = withRunLocalState(latestRunCache)
         return {
           ok: true as const,
           message: '已移回待我审查',

@@ -3,6 +3,7 @@ import type { BoardHost, LiveSession } from './protocol'
 import { LOCAL_HOST_INFO, type HostDiscovery, type HostRead, type OrcaCliAdapter } from './orcaCli'
 import { OsaCli, type OsaRunJson, type OsaRunText } from './osaCli'
 import { BotNeedsYouClient, botItemCardId, type BotNeedsYouRunner } from './botNeedsYou'
+import { buildRunRows, runMessageCardId, runTaskCardId } from './osaState'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -458,7 +459,7 @@ test('Run/ticket cards integrate with three-state review, detail, actions, scan 
   const doctor = await worker.request('runs.doctor', { force: true })
   assert.equal(doctor.cliVersion, '1.4.312')
   assert.equal(doctor.runtimeVersion, '1.4.312')
-  assert.equal(doctor.manifest.version, '0.2.2')
+  assert.equal(doctor.manifest.version, '0.2.3')
   assert.equal(doctor.manifest.compatible, true)
   assert.equal(doctor.contractOk, true)
   assert.equal(doctor.storage.schemaVersion, 1)
@@ -607,6 +608,228 @@ test('stale blocked remote ticket is auto-archived, excluded from urgent/status/
   assert.equal(secondClean.ok, true)
   assert.equal(secondClean.cleaned, 0)
   assert.equal(secondClean.message, '没有可清理的项')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('runs.list reflects confirmed and cleaned Run rows, persists across restart, and keeps active tasks', async () => {
+  const recentIso = new Date(Date.now() - 5 * 60 * 1000).toISOString()
+  const oldIso = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString()
+  const hosts: Record<string, FakeHostRuns> = {
+    local: {
+      runs: [
+        {
+          id: 'run_confirm',
+          objective: '确认与清理测试',
+          coordinator_handle: 'orca_session_id:router_confirm',
+          updated_at: recentIso
+        },
+        {
+          id: 'run_old',
+          objective: '旧历史 Run',
+          coordinator_handle: 'orca_session_id:router_old',
+          updated_at: oldIso
+        }
+      ],
+      tasks: {
+        run_confirm: [
+          {
+            id: 'task_blocked',
+            run_id: 'run_confirm',
+            task_title: '待确认阻塞',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：确认吗？"}',
+            dispatch_id: 'ctx_blocked',
+            updated_at: recentIso
+          },
+          {
+            id: 'task_active',
+            run_id: 'run_confirm',
+            task_title: '进行中任务',
+            status: 'dispatched',
+            deps: '[]',
+            result: '正在执行',
+            dispatch_id: 'ctx_active',
+            updated_at: recentIso
+          },
+          {
+            id: 'task_done',
+            run_id: 'run_confirm',
+            task_title: '已完成任务',
+            status: 'completed',
+            deps: '[]',
+            result: '全部完成',
+            dispatch_id: 'ctx_done',
+            updated_at: recentIso
+          }
+        ],
+        run_old: [
+          {
+            id: 'task_old_blocked',
+            run_id: 'run_old',
+            task_title: '历史阻塞任务',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：旧问题？"}',
+            updated_at: oldIso
+          }
+        ]
+      },
+      workers: {
+        run_confirm: [
+          {
+            dispatchId: 'ctx_blocked',
+            taskId: 'task_blocked',
+            projection: {
+              outcome: 'in_progress',
+              liveness: { verdict: 'live' },
+              stage: { activity: 'working' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-1' }
+            }
+          },
+          {
+            dispatchId: 'ctx_active',
+            taskId: 'task_active',
+            projection: {
+              outcome: 'in_progress',
+              liveness: { verdict: 'live' },
+              stage: { activity: 'working' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-1' }
+            }
+          },
+          {
+            dispatchId: 'ctx_done',
+            taskId: 'task_done',
+            projection: {
+              outcome: 'succeeded',
+              liveness: { verdict: 'exited' },
+              stage: { activity: '' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-1' }
+            }
+          }
+        ],
+        run_old: []
+      },
+      messages: [
+        {
+          id: 'msg_confirm',
+          run_id: 'run_confirm',
+          from_handle: 'structworker_blocked',
+          to_handle: 'run:run_confirm',
+          type: 'question',
+          subject: '确认问题',
+          body: '是否合并？',
+          payload: JSON.stringify({ taskId: 'task_blocked', dispatchId: 'ctx_blocked' }),
+          read: 0,
+          delivered_at: recentIso,
+          created_at: recentIso
+        }
+      ],
+      worktrees: [{ id: 'wt-1', displayName: '前端改版', path: '/repo', projectId: 'project_1' }],
+      projects: [{ id: 'project_1', displayName: 'Acme' }]
+    }
+  }
+  const cli = makeMockCli({ sessions: [], discovery: { hosts: [LOCAL_HOST_INFO], warnings: [] } })
+  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const host = mockHost()
+  let worker = await mountWorker(workerModule, { host })
+
+  const blockedId = runTaskCardId('local', 'run_confirm', 'task_blocked')
+  const activeId = runTaskCardId('local', 'run_confirm', 'task_active')
+  const doneId = runTaskCardId('local', 'run_confirm', 'task_done')
+  const messageId = runMessageCardId('local', 'run_confirm', 'msg_confirm')
+  const oldBlockedId = runTaskCardId('local', 'run_old', 'task_old_blocked')
+
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.cards.find((card) => card.id === blockedId)?.bucket, 'review')
+  assert.equal(snap.cards.find((card) => card.id === activeId)?.bucket, 'working')
+  assert.equal(snap.cards.find((card) => card.id === messageId)?.bucket, 'review')
+  assert.equal(snap.counts.review, 2)
+  assert.equal(snap.counts.working, 1)
+
+  const before = await worker.request('runs.list', {})
+  assert.deepEqual(before.confirmedIds || [], [])
+  assert.equal(buildRunRows(before, Date.now()).find((row) => row.id === blockedId)?.section, 'attention')
+
+  const completedTask = await worker.request('card.complete', { id: blockedId })
+  assert.equal(completedTask.ok, true)
+  assert.equal(completedTask.snapshot?.counts.review, 1)
+  const afterTask = await worker.request('runs.list', {})
+  assert.equal(afterTask.confirmedIds?.includes(blockedId), true)
+  assert.equal(afterTask.confirmedIds?.includes(activeId), false)
+  const rowsAfterTask = buildRunRows(afterTask, Date.now())
+  assert.equal(rowsAfterTask.find((row) => row.id === blockedId)?.section, 'history')
+  assert.equal(rowsAfterTask.find((row) => row.id === activeId)?.section, 'working')
+  assert.equal(rowsAfterTask.find((row) => row.id === messageId)?.section, 'attention')
+
+  const replied = await worker.request('runs.action', {
+    host: 'local',
+    runId: 'run_confirm',
+    messageId: 'msg_confirm',
+    kind: 'reply',
+    text: '可以合并'
+  })
+  assert.equal(replied.ok, true)
+  assert.equal(replied.snapshot?.counts.review, 0)
+  assert.equal(replied.snapshot?.counts.working, 1)
+  const afterReply = await worker.request('runs.list', {})
+  assert.equal(afterReply.confirmedIds?.includes(messageId), true)
+  const rowsAfterReply = buildRunRows(afterReply, Date.now())
+  assert.equal(rowsAfterReply.some((row) => row.section === 'attention'), false)
+  assert.equal(rowsAfterReply.find((row) => row.id === activeId)?.section, 'working')
+
+  const scan = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan.summary.blocked, 0)
+  assert.equal(scan.summary.unanswered, 0)
+
+  await worker.deactivate()
+  worker = await mountWorker(workerModule, { host })
+  const restarted = await worker.request('board.get', { refresh: true })
+  assert.equal(restarted.counts.review, 0)
+  assert.equal(restarted.counts.working, 1)
+  const persisted = await worker.request('runs.list', {})
+  assert.equal(persisted.confirmedIds?.includes(blockedId), true)
+  assert.equal(persisted.confirmedIds?.includes(messageId), true)
+  assert.equal(
+    buildRunRows(persisted, Date.now()).some((row) => row.section === 'attention'),
+    false
+  )
+
+  const reopened = await worker.request('card.reopen', { id: blockedId })
+  assert.equal(reopened.ok, true)
+  assert.ok((reopened.snapshot?.counts.review || 0) >= 1)
+  const afterReopen = await worker.request('runs.list', {})
+  assert.equal(afterReopen.confirmedIds?.includes(blockedId), false)
+  assert.equal(
+    buildRunRows(afterReopen, Date.now()).find((row) => row.id === blockedId)?.section,
+    'attention'
+  )
+  const reconfirmed = await worker.request('card.complete', { id: blockedId })
+  assert.equal(reconfirmed.ok, true)
+  assert.equal(reconfirmed.snapshot?.counts.review, 0)
+
+  const withHistory = await worker.request('runs.list', { force: true, includeHistory: true })
+  assert.ok(withHistory.runs.some((run) => run.runId === 'run_old'))
+  const cleaned = await worker.request('runs.clean', {})
+  assert.equal(cleaned.ok, true)
+  assert.ok((cleaned.cleaned || 0) >= 2)
+  const afterClean = await worker.request('runs.list', { includeHistory: true })
+  assert.equal(afterClean.confirmedIds?.includes(blockedId), true)
+  assert.equal(afterClean.confirmedIds?.includes(messageId), true)
+  assert.equal(afterClean.dismissedIds?.includes(doneId), true)
+  assert.equal(afterClean.dismissedIds?.includes(oldBlockedId), true)
+  assert.equal(afterClean.dismissedIds?.includes(activeId), false)
+  const rowsAfterClean = buildRunRows(afterClean, Date.now())
+  assert.equal(rowsAfterClean.some((row) => row.id === doneId), false)
+  assert.equal(rowsAfterClean.some((row) => row.id === oldBlockedId), false)
+  assert.equal(rowsAfterClean.find((row) => row.id === activeId)?.section, 'working')
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()

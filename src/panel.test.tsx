@@ -8,6 +8,7 @@ import type {
   ScanResult
 } from './osaProtocol'
 import { emptyRunBoardSnapshot } from './osaProtocol'
+import { runMessageCardId, runTaskCardId } from './osaState'
 import * as panelModule from './panel'
 
 let panel: TestPanel | undefined
@@ -505,6 +506,296 @@ function sampleRunSnapshot(): RunBoardSnapshot {
   }
 }
 
+function sampleBadgeRunSnapshot(): RunBoardSnapshot {
+  const now = Date.now()
+  const recent = new Date(now - 5 * 60 * 1000).toISOString()
+  const old = new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString()
+  const baseTask = (overrides: Partial<RunView['tasks'][number]>): RunView['tasks'][number] => ({
+    id: 'task',
+    runId: 'run_badge_1',
+    title: '任务',
+    status: 'blocked',
+    spec: '',
+    result: '',
+    resultTitle: '',
+    resultSource: '',
+    dependencies: [],
+    updatedAt: recent,
+    dispatchId: '',
+    assignee: '',
+    ...overrides
+  })
+  const run1: RunView = {
+    runId: 'run_badge_1',
+    name: '徽章筛选 Run',
+    objective: '验证徽章筛选',
+    project: 'project_1',
+    projectName: 'Acme',
+    handle: 'orca_session_id:router_1',
+    canReassess: true,
+    activeTaskCount: 1,
+    tasks: [
+      baseTask({
+        id: 't_blocked',
+        title: '阻塞中的任务',
+        status: 'blocked',
+        result: '问题：要处理吗？',
+        resultTitle: '等待确认',
+        blockedQuestion: '问题：要处理吗？',
+        dispatchId: 'ctx_b'
+      }),
+      baseTask({
+        id: 't_failed',
+        title: '失败的任务',
+        status: 'failed',
+        result: 'boom',
+        dispatchId: 'ctx_f'
+      }),
+      baseTask({
+        id: 't_overdue',
+        title: '到期复查任务',
+        status: 'pending',
+        result: '复查：2020-01-01',
+        reviewDate: '2020-01-01',
+        dispatchId: 'ctx_o'
+      }),
+      baseTask({
+        id: 't_active',
+        title: '活动中的任务',
+        status: 'dispatched',
+        result: '正在执行',
+        dispatchId: 'ctx_a'
+      }),
+      baseTask({
+        id: 't_done',
+        title: '已完成的任务',
+        status: 'completed',
+        result: '全部完成',
+        dispatchId: 'ctx_d'
+      })
+    ],
+    workers: [],
+    messages: [
+      {
+        id: 'msg_pending',
+        from: 'structworker_b',
+        to: 'run:run_badge_1',
+        subject: '待回复消息',
+        body: '需要回复吗？',
+        type: 'question',
+        createdAt: recent,
+        unread: true,
+        deliveredAt: recent,
+        delivered: true,
+        taskId: 't_blocked',
+        dispatchId: 'ctx_b',
+        threadId: '',
+        replied: false,
+        source: '',
+        systemReceipt: false
+      }
+    ],
+    updatedAt: recent,
+    host: 'local',
+    hostName: '本机'
+  }
+  const run2: RunView = {
+    runId: 'run_badge_2',
+    name: '第二个 Run',
+    objective: '验证活动筛选',
+    project: 'project_1',
+    projectName: 'Acme',
+    handle: 'orca_session_id:router_2',
+    canReassess: true,
+    activeTaskCount: 1,
+    tasks: [
+      baseTask({
+        id: 't_ready',
+        runId: 'run_badge_2',
+        title: '就绪任务',
+        status: 'ready',
+        result: '等待派发'
+      })
+    ],
+    workers: [],
+    messages: [],
+    updatedAt: recent,
+    host: 'local',
+    hostName: '本机'
+  }
+  const run3: RunView = {
+    runId: 'run_badge_3',
+    name: '旧 Run',
+    objective: '历史阻塞',
+    project: 'project_1',
+    projectName: 'Acme',
+    handle: 'orca_session_id:router_3',
+    canReassess: true,
+    activeTaskCount: 0,
+    tasks: [
+      baseTask({
+        id: 't_history_blocked',
+        runId: 'run_badge_3',
+        title: '历史阻塞任务',
+        status: 'blocked',
+        result: '问题：旧问题？',
+        blockedQuestion: '问题：旧问题？',
+        updatedAt: old
+      })
+    ],
+    workers: [],
+    messages: [],
+    updatedAt: old,
+    host: 'local',
+    hostName: '本机'
+  }
+  return {
+    runs: [run1, run2, run3],
+    workspaces: [
+      { id: 'wt-1', name: '前端改版', path: '/repo', project: 'project_1', projectName: 'Acme', host: 'local' }
+    ],
+    projects: [{ id: 'project_1', name: 'Acme', host: 'local' }],
+    agents: [{ id: 'codex', name: 'Codex', host: 'local' }],
+    stats: {
+      totalRuns: 3,
+      totalTasks: 7,
+      completedTasks: 1,
+      activeTasks: 2,
+      blockedTasks: 1,
+      failedTasks: 1,
+      overduePendingTasks: 1,
+      actionableMessages: 1,
+      noRouterRuns: 0,
+      byRun: [{ key: 'run_badge_1', label: '徽章筛选 Run', count: 1 }],
+      byProject: [{ key: 'project_1', label: 'Acme', count: 1 }],
+      byWorkspace: [{ key: 'wt-1', label: '前端改版', count: 1 }],
+      byAgent: [{ key: 'codex', label: 'codex', count: 1 }]
+    },
+    more: false,
+    warnings: [],
+    refreshedAt: now
+  }
+}
+
+function sampleConfirmRunSnapshot(): RunBoardSnapshot {
+  const now = Date.now()
+  const recent = new Date(now - 5 * 60 * 1000).toISOString()
+  const task = (
+    id: string,
+    title: string,
+    status: string,
+    result: string,
+    dispatchId: string
+  ): RunView['tasks'][number] => ({
+    id,
+    runId: 'run_confirm',
+    title,
+    status,
+    spec: '',
+    result,
+    resultTitle: '',
+    resultSource: '',
+    dependencies: [],
+    updatedAt: recent,
+    dispatchId,
+    assignee: '',
+    ...(status === 'blocked' ? { blockedQuestion: result } : {})
+  })
+  const run: RunView = {
+    runId: 'run_confirm',
+    name: '确认 Run',
+    objective: '验证确认完成',
+    project: 'project_1',
+    projectName: 'Acme',
+    handle: 'orca_session_id:router_confirm',
+    canReassess: true,
+    activeTaskCount: 1,
+    tasks: [
+      task('t_blocked', '待确认阻塞', 'blocked', '问题：确认吗？', 'ctx_b'),
+      task('t_active', '进行中任务', 'dispatched', '正在执行', 'ctx_a')
+    ],
+    workers: [
+      {
+        dispatchId: 'ctx_b',
+        taskId: 't_blocked',
+        state: 'in_progress',
+        liveness: 'live',
+        activity: 'working',
+        agent: 'codex',
+        agentSource: '',
+        terminal: 'term_b',
+        terminalState: 'active',
+        workspace: 'wt-1',
+        hostId: 'local',
+        updatedAt: ''
+      },
+      {
+        dispatchId: 'ctx_a',
+        taskId: 't_active',
+        state: 'in_progress',
+        liveness: 'live',
+        activity: 'working',
+        agent: 'codex',
+        agentSource: '',
+        terminal: 'term_a',
+        terminalState: 'active',
+        workspace: 'wt-1',
+        hostId: 'local',
+        updatedAt: ''
+      }
+    ],
+    messages: [
+      {
+        id: 'msg_confirm',
+        from: 'structworker_b',
+        to: 'run:run_confirm',
+        subject: '待回复消息',
+        body: '要回复吗？',
+        type: 'question',
+        createdAt: recent,
+        unread: true,
+        deliveredAt: recent,
+        delivered: true,
+        taskId: 't_blocked',
+        dispatchId: 'ctx_b',
+        threadId: '',
+        replied: false,
+        source: '',
+        systemReceipt: false
+      }
+    ],
+    updatedAt: recent,
+    host: 'local',
+    hostName: '本机'
+  }
+  return {
+    runs: [run],
+    workspaces: [
+      { id: 'wt-1', name: '前端改版', path: '/repo', project: 'project_1', projectName: 'Acme', host: 'local' }
+    ],
+    projects: [{ id: 'project_1', name: 'Acme', host: 'local' }],
+    agents: [{ id: 'codex', name: 'Codex', host: 'local' }],
+    stats: {
+      totalRuns: 1,
+      totalTasks: 2,
+      completedTasks: 0,
+      activeTasks: 1,
+      blockedTasks: 1,
+      failedTasks: 0,
+      overduePendingTasks: 0,
+      actionableMessages: 1,
+      noRouterRuns: 0,
+      byRun: [],
+      byProject: [],
+      byWorkspace: [],
+      byAgent: []
+    },
+    more: false,
+    warnings: [],
+    refreshedAt: now
+  }
+}
+
 function sampleDoctorReport(): DoctorReport {
   return {
     ok: true,
@@ -699,6 +990,256 @@ test('shows Run/工单 in a secondary collapsible section with cache, grouping, 
   assert.ok(panel.find({ text: /合并登录修复/ }))
   await panel.select({ label: 'Run 分组' }, 'project')
   assert.ok(panel.find({ text: /Acme/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('Run / 工单 header badges filter rows, reflect selection, and restore all', async () => {
+  const snap = sampleSnapshot(false)
+  snap.runSummary = {
+    totalRuns: 3,
+    activeTasks: 2,
+    completedTasks: 1,
+    blockedTasks: 1,
+    failedTasks: 1,
+    overduePendingTasks: 1,
+    unansweredMessages: 1,
+    noRouterRuns: 0,
+    urgent: 2,
+    todo: 4,
+    truncated: false,
+    omittedRuns: 0,
+    omittedTasks: 0,
+    omittedMessages: 0,
+    omittedWorkspaces: 0,
+    warnings: []
+  }
+  const runSnap = sampleBadgeRunSnapshot()
+  const runListCalls: Array<Record<string, unknown>> = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': (input: unknown) => {
+        runListCalls.push((input || {}) as Record<string, unknown>)
+        return runSnap
+      },
+      'runs.doctor': () => sampleDoctorReport()
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await openRunSection(panel)
+  const button = (text: string) => panel!.find({ role: 'button', text })
+
+  assert.ok(button('待处理 4'))
+  assert.ok(button('Run 3'))
+  assert.ok(button('阻塞 1'))
+  assert.ok(button('失败 1'))
+  assert.ok(button('到期复查 1'))
+  assert.ok(button('已完成 1'))
+  assert.ok(button('活动 2'))
+  assert.equal(button('待处理 4')?.props.variant, 'outline')
+  assert.ok(panel.find({ text: /阻塞中的任务/ }))
+  assert.ok(panel.find({ text: /失败的任务/ }))
+  assert.ok(panel.find({ text: /到期复查任务/ }))
+  assert.ok(panel.find({ text: /活动中的任务/ }))
+  assert.ok(panel.find({ text: /就绪任务/ }))
+  assert.ok(panel.find({ text: /待回复消息/ }))
+  assert.equal(panel.find({ text: /已完成的任务/ }), null)
+  assert.equal(panel.find({ text: /历史阻塞任务/ }), null)
+
+  await panel.press({ role: 'button', text: '待处理 4' })
+  assert.equal(button('待处理 4')?.props.variant, 'solid')
+  assert.ok(panel.find({ text: /阻塞中的任务/ }))
+  assert.ok(panel.find({ text: /失败的任务/ }))
+  assert.ok(panel.find({ text: /到期复查任务/ }))
+  assert.ok(panel.find({ text: /待回复消息/ }))
+  assert.equal(panel.find({ text: /活动中的任务/ }), null)
+  assert.equal(panel.find({ text: /就绪任务/ }), null)
+  await panel.press({ role: 'button', text: '待处理 4' })
+  assert.equal(button('待处理 4')?.props.variant, 'outline')
+  assert.ok(panel.find({ text: /活动中的任务/ }))
+
+  await panel.press({ role: 'button', text: '阻塞 1' })
+  assert.equal(button('阻塞 1')?.props.variant, 'solid')
+  assert.ok(panel.find({ text: /阻塞中的任务/ }))
+  assert.equal(panel.find({ text: /失败的任务/ }), null)
+  assert.equal(panel.find({ text: /活动中的任务/ }), null)
+  await panel.press({ role: 'button', text: '阻塞 1' })
+  assert.equal(button('阻塞 1')?.props.variant, 'outline')
+  assert.ok(panel.find({ text: /失败的任务/ }))
+
+  await panel.press({ role: 'button', text: '失败 1' })
+  assert.equal(button('失败 1')?.props.variant, 'solid')
+  assert.ok(panel.find({ text: /失败的任务/ }))
+  assert.equal(panel.find({ text: /阻塞中的任务/ }), null)
+  await panel.press({ role: 'button', text: '失败 1' })
+
+  await panel.press({ role: 'button', text: '到期复查 1' })
+  assert.equal(button('到期复查 1')?.props.variant, 'solid')
+  assert.ok(panel.find({ text: /到期复查任务/ }))
+  assert.equal(panel.find({ text: /失败的任务/ }), null)
+  await panel.press({ role: 'button', text: '到期复查 1' })
+
+  await panel.press({ role: 'button', text: '活动 2' })
+  assert.equal(button('活动 2')?.props.variant, 'solid')
+  assert.ok(panel.find({ text: /活动中的任务/ }))
+  assert.ok(panel.find({ text: /就绪任务/ }))
+  assert.equal(panel.find({ text: /阻塞中的任务/ }), null)
+  assert.equal(panel.find({ text: /待回复消息/ }), null)
+  await panel.press({ role: 'button', text: '活动 2' })
+  assert.equal(button('活动 2')?.props.variant, 'outline')
+  assert.ok(panel.find({ text: /阻塞中的任务/ }))
+
+  const beforeCompleted = runListCalls.length
+  await panel.press({ role: 'button', text: '已完成 1' })
+  assert.ok(
+    runListCalls.slice(beforeCompleted).some((call) => call.includeHistory === true),
+    'completed badge should fetch history'
+  )
+  assert.equal(button('已完成 1')?.props.variant, 'solid')
+  assert.equal(panel.valueOf({ label: 'Run 筛选状态' }), 'completed')
+  assert.ok(panel.find({ text: /已完成的任务/ }))
+  assert.equal(panel.find({ text: /历史阻塞任务/ }), null)
+  await panel.press({ role: 'button', text: '已完成 1' })
+  assert.equal(button('已完成 1')?.props.variant, 'outline')
+  assert.equal(panel.valueOf({ label: 'Run 筛选状态' }), '__all__')
+  assert.equal(panel.find({ text: /已完成的任务/ }), null)
+
+  const beforeRunAll = runListCalls.length
+  await panel.press({ role: 'button', text: 'Run 3' })
+  assert.ok(
+    runListCalls.slice(beforeRunAll).some((call) => call.includeHistory === true),
+    'Run badge should fetch history'
+  )
+  assert.equal(button('Run 3')?.props.variant, 'solid')
+  assert.equal(panel.valueOf({ label: 'Run 分组' }), 'run')
+  assert.equal(panel.valueOf({ label: 'Run 筛选状态' }), '__all__')
+  assert.ok(panel.find({ text: /已完成的任务/ }))
+  assert.ok(panel.find({ text: /历史阻塞任务/ }))
+  await panel.press({ role: 'button', text: 'Run 3' })
+  assert.equal(button('Run 3')?.props.variant, 'outline')
+  assert.equal(panel.find({ text: /已完成的任务/ }), null)
+  assert.ok(panel.find({ text: /活动中的任务/ }))
+
+  await panel.press({ role: 'button', text: /紧急 2/ })
+  assert.ok(panel.find({ type: 'Heading', text: '紧急项' }))
+  await panel.press({ role: 'button', text: '已完成 1' })
+  assert.equal(panel.find({ type: 'Heading', text: '紧急项' }), null)
+  assert.equal(button('已完成 1')?.props.variant, 'solid')
+  assert.ok(panel.find({ text: /已完成的任务/ }))
+  await panel.press({ role: 'button', text: '已完成 1' })
+  assert.ok(panel.find({ type: 'Heading', text: '待我审查' }))
+  assert.equal(button('已完成 1')?.props.variant, 'outline')
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('Run / 工单 header cleanup button calls runs.clean, reports result, and refreshes rows', async () => {
+  const snap = sampleSnapshot(false)
+  const initialRunSnap = sampleBadgeRunSnapshot()
+  const dismissedIds = [
+    runTaskCardId('local', 'run_badge_1', 't_done'),
+    runTaskCardId('local', 'run_badge_3', 't_history_blocked')
+  ]
+  let cleanCalls = 0
+  let cleaned = false
+  let listCalls = 0
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => {
+        listCalls += 1
+        return cleaned ? { ...initialRunSnap, dismissedIds } : initialRunSnap
+      },
+      'runs.doctor': () => sampleDoctorReport(),
+      'runs.clean': () => {
+        cleanCalls += 1
+        cleaned = true
+        return { ok: true, cleaned: 2, message: '已清理 2 项', snapshot: snap }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await openRunSection(panel)
+  await panel.press({ role: 'button', text: /显示历史/ })
+  assert.ok(panel.find({ text: /已完成的任务/ }))
+  assert.ok(panel.find({ text: /历史阻塞任务/ }))
+
+  const cleanButtons = panel.findAll({ role: 'button', text: '清理' })
+  assert.ok(cleanButtons.length >= 2, 'header and Run / 工单 section both expose cleanup')
+  await panel.press(cleanButtons[cleanButtons.length - 1])
+  assert.equal(cleanCalls, 1)
+  assert.ok(panel.find({ text: /已清理 2 项/ }))
+  assert.equal(panel.find({ text: /已完成的任务/ }), null)
+  assert.equal(panel.find({ text: /历史阻塞任务/ }), null)
+  assert.ok(panel.find({ text: /活动中的任务/ }))
+  assert.ok(listCalls >= 2, 'cleanup should refresh Run / 工单 rows')
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('confirming Run / 工单 rows removes attention rows immediately and keeps active work', async () => {
+  const snap = sampleSnapshot(false)
+  snap.cards = []
+  snap.counts = { review: 0, working: 0, done: 0 }
+  const runSnap = sampleConfirmRunSnapshot()
+  const blockedId = runTaskCardId('local', 'run_confirm', 't_blocked')
+  const activeId = runTaskCardId('local', 'run_confirm', 't_active')
+  const messageId = runMessageCardId('local', 'run_confirm', 'msg_confirm')
+  let confirmedIds: string[] = []
+  const completeCalls: string[] = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => ({ ...runSnap, confirmedIds: [...confirmedIds] }),
+      'runs.doctor': () => sampleDoctorReport(),
+      'card.complete': (input: unknown) => {
+        const { id } = input as { id: string }
+        completeCalls.push(id)
+        confirmedIds = [...confirmedIds, id]
+        return { ok: true, message: '已确认完成', snapshot: snap }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await openRunSection(panel)
+
+  assert.ok(panel.find({ role: 'button', text: '待处理 2' }))
+  assert.ok(panel.find({ role: 'button', text: '活动 1' }))
+  assert.ok(panel.find({ text: /待确认阻塞/ }))
+  assert.ok(panel.find({ text: /待回复消息/ }))
+  assert.ok(panel.find({ text: /进行中任务/ }))
+
+  let confirmButtons = panel.findAll({ role: 'button', text: '确认完成' })
+  assert.equal(confirmButtons.length, 3)
+  await panel.press(confirmButtons[0])
+  assert.equal(completeCalls[0], blockedId)
+  assert.equal(panel.find({ text: /待确认阻塞/ }), null)
+  assert.ok(panel.find({ text: /待回复消息/ }))
+  assert.ok(panel.find({ text: /进行中任务/ }))
+  assert.ok(panel.find({ role: 'button', text: '待处理 1' }))
+
+  confirmButtons = panel.findAll({ role: 'button', text: '确认完成' })
+  assert.equal(confirmButtons.length, 2)
+  await panel.press(confirmButtons[confirmButtons.length - 1])
+  assert.equal(completeCalls[1], messageId)
+  assert.equal(panel.find({ text: /待回复消息/ }), null)
+  assert.ok(panel.find({ text: /进行中任务/ }))
+  assert.equal(panel.find({ role: 'button', text: '待处理 1' }), null)
+  assert.ok(panel.find({ role: 'button', text: '活动 1' }))
+  assert.equal(confirmedIds.includes(activeId), false)
+
+  await panel.press({ role: 'button', text: /显示历史/ })
+  assert.ok(panel.find({ text: /待确认阻塞/ }))
+  assert.ok(panel.find({ text: /待回复消息/ }))
+  assert.ok(panel.find({ text: /进行中任务/ }))
+  assert.ok(panel.findAll({ text: '已确认' }).length >= 2)
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
