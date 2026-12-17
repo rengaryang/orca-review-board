@@ -64,17 +64,23 @@ import {
 } from './osaProtocol'
 import {
   buildRunDescriptors,
+  buildRunRows,
   buildScanItems,
   cleanRunCards,
   confirmRunCard,
   filterRunSnapshotForQuery,
   isRunCardId,
+  isRunTicketCard,
+  isUrgentReviewCard,
   normalizeRunStore,
   reconcileRunCards,
   reopenRunCard,
+  runRowIsPending,
+  runRowIsWorking,
   runMessageCardId,
   runNoRouterCardId,
   runTaskCardId,
+  summarizeRunVisibility,
   summarizeScanItems
 } from './osaState'
 import { cachePreview, migrateCache } from './osaCache'
@@ -676,34 +682,60 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureRunStateLoaded()
     const fullSettings = preloadedSettings ?? (await readSettings())
     const { cards: sessionCards } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
+    const now = Date.now()
+    const runVisibility = summarizeRunVisibility(
+      buildRunRows(latestRunCache, now).filter(
+        (row) =>
+          !isWorkspaceHidden(row.workspaceName || row.workspace, fullSettings.hiddenWorkspaces)
+      )
+    )
+    const visibleRunRowIds = new Set(runVisibility.visible.map((row) => row.id))
     // Only current/active Run cards enter the main board and its counts; old history stays in Run / 工单.
     const visibleRunCards = lastRunCards.filter(
       (card) =>
         !card.historical &&
+        !card.lost &&
         !isWorkspaceHidden(card.workspace, fullSettings.hiddenWorkspaces) &&
-        runCardPresentInSnapshot(card, latestRunCache)
+        runCardPresentInSnapshot(card, latestRunCache) &&
+        (card.bucket === 'done' || visibleRunRowIds.has(card.id))
     )
     const cappedRun = capRunCards(visibleRunCards)
     const botCardsAll = botItems
       .map(botItemToReviewCard)
       .filter((card) => !isWorkspaceHidden(card.workspace, fullSettings.hiddenWorkspaces))
     const botCards = botCardsAll.slice(0, MAX_BOT_CARDS).map(trimBotCardForSnapshot)
+    const mainCards = [...sessionCards, ...botCards].filter(
+      (card) => !card.historical && !card.lost && !isRunTicketCard(card)
+    )
     const cards = mergeCards(sessionCards, [...botCards, ...cappedRun.cards])
-
-    const counts = { review: 0, working: 0, done: 0 }
-    for (const card of cards) counts[card.bucket] += 1
+    const counts = {
+      review:
+        mainCards.filter((card) => card.bucket === 'review').length + runVisibility.pending.length,
+      working:
+        mainCards.filter((card) => card.bucket === 'working').length + runVisibility.working.length,
+      done:
+        mainCards.filter((card) => card.bucket === 'done').length +
+        cappedRun.cards.filter((card) => card.bucket === 'done').length
+    }
 
     const wsMap = new Map<string, WorkspaceOption>()
-    for (const card of cards) {
-      const ws = wsMap.get(card.workspace) ?? {
-        name: card.workspace,
-        repo: card.repo,
-        reviewCount: 0,
-        workingCount: 0
-      }
+    const touchWorkspace = (name: string, repo: string): WorkspaceOption => {
+      const existing = wsMap.get(name)
+      if (existing) return existing
+      const next: WorkspaceOption = { name, repo, reviewCount: 0, workingCount: 0 }
+      wsMap.set(name, next)
+      return next
+    }
+    for (const card of mainCards) {
+      const ws = touchWorkspace(card.workspace, card.repo)
       if (card.bucket === 'review') ws.reviewCount += 1
       if (card.bucket === 'working') ws.workingCount += 1
-      wsMap.set(card.workspace, ws)
+    }
+    for (const row of runVisibility.visible) {
+      const name = row.workspaceName || row.workspace || row.projectName || '未分组工作区'
+      const ws = touchWorkspace(name, row.projectName || row.project)
+      if (runRowIsPending(row)) ws.reviewCount += 1
+      if (runRowIsWorking(row)) ws.workingCount += 1
     }
     const workspaces = [...wsMap.values()].sort((a, b) => {
       if (b.reviewCount !== a.reviewCount) return b.reviewCount - a.reviewCount
@@ -712,11 +744,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
 
     const countsByHost = new Map<string, { review: number; working: number }>()
-    for (const card of cards) {
-      const hostCounts = countsByHost.get(card.env) ?? { review: 0, working: 0 }
+    const touchHostCounts = (key: string) => {
+      const existing = countsByHost.get(key)
+      if (existing) return existing
+      const next = { review: 0, working: 0 }
+      countsByHost.set(key, next)
+      return next
+    }
+    for (const card of mainCards) {
+      const hostCounts = touchHostCounts(card.env)
       if (card.bucket === 'review') hostCounts.review += 1
       if (card.bucket === 'working') hostCounts.working += 1
-      countsByHost.set(card.env, hostCounts)
+    }
+    for (const row of runVisibility.visible) {
+      const hostCounts = touchHostCounts(row.host)
+      if (runRowIsPending(row)) hostCounts.review += 1
+      if (runRowIsWorking(row)) hostCounts.working += 1
     }
     const hosts = hostOptions.map((host) => {
       const hostCounts = countsByHost.get(host.key)
@@ -729,9 +772,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const knownHostKeys = new Set(hosts.map((host) => host.key))
     for (const [key, hostCounts] of countsByHost) {
       if (knownHostKeys.has(key)) continue
+      const sample = runVisibility.visible.find((row) => row.host === key)
       hosts.push({
         key,
-        name: hostLabel(key),
+        name: sample?.hostName || hostLabel(key),
         kind: key === LOCAL_HOST ? 'local' : 'remote',
         reviewCount: hostCounts.review,
         workingCount: hostCounts.working,
@@ -739,25 +783,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
 
-    const stats = latestRunCache.stats
-    const runReviewCards = cappedRun.cards.filter((card) => card.bucket === 'review')
-    const sessionNeedsDecision = sessionCards.filter((card) => card.bucket === 'review' && card.needsDecision).length
-    const runUrgent = runReviewCards.filter(
-      (card) =>
-        card.ticketStatus === 'blocked' ||
-        card.ticketStatus === 'failed' ||
-        card.ticketStatus === 'overdue-pending'
+    const mainUrgent = mainCards.filter(
+      (card) => card.bucket === 'review' && isUrgentReviewCard(card)
     ).length
     const runSummary: RunBoardSummary = {
-      totalRuns: stats.totalRuns,
-      activeTasks: stats.activeTasks,
-      completedTasks: stats.completedTasks,
-      blockedTasks: stats.blockedTasks,
-      failedTasks: stats.failedTasks,
-      overduePendingTasks: stats.overduePendingTasks,
-      unansweredMessages: stats.actionableMessages,
-      noRouterRuns: stats.noRouterRuns,
-      urgent: sessionNeedsDecision + runUrgent + botCards.length,
+      totalRuns: latestRunCache.runs.length,
+      activeTasks: runVisibility.active.length,
+      completedTasks: runVisibility.completed.length,
+      blockedTasks: runVisibility.blocked.length,
+      failedTasks: runVisibility.failed.length,
+      overduePendingTasks: runVisibility.overdue.length,
+      unansweredMessages: runVisibility.unanswered.length,
+      noRouterRuns: runVisibility.noRouter.length,
+      urgent: mainUrgent + runVisibility.urgent.length,
       todo: counts.review,
       truncated: Boolean(latestRunCache.cache?.truncated),
       omittedRuns: latestRunCache.cache?.omittedRuns ?? 0,

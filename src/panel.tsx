@@ -29,7 +29,6 @@ import {
 import type { BoardSnapshot, ReviewCard, WorkspaceScopeSetting } from './protocol'
 import { CACHE_VERSION, migrateCache } from './osaCache'
 import {
-  ACTIVE_TASK_STATUSES,
   emptyRunBoardSnapshot,
   workerWindowEnded,
   type DoctorReport,
@@ -40,15 +39,149 @@ import {
 import {
   buildRunRows,
   groupRunRows,
+  isRunTicketCard,
+  isUrgentReviewCard,
+  runRowIsPending,
+  runRowIsUrgent,
+  runRowIsWorking,
   runRowMatches,
+  runRowMatchesScope,
+  summarizeRunVisibility,
   type RunGroupMode,
   type RunRow
 } from './osaState'
+import { isWorkspaceHidden } from './state'
 
 const ALL_HOSTS = '__all_hosts__'
 const ALL_WORKSPACES = '__all__'
 const FOCUSED_WORKSPACE = '__focused__'
 const ALL = '__all__'
+
+interface ScopeCounts {
+  pending: number
+  working: number
+}
+
+interface HostScopeEntry {
+  key: string
+  name: string
+  kind: 'local' | 'remote'
+}
+
+interface WorkspaceScopeEntry {
+  value: string
+  name: string
+  repo: string
+}
+
+function scopeHostKey(selectedHost: string): string | undefined {
+  return selectedHost === ALL_HOSTS ? undefined : selectedHost
+}
+
+function effectiveWorkspaceName(
+  data: BoardSnapshot,
+  selectedWorkspace: string
+): string | null {
+  if (selectedWorkspace === FOCUSED_WORKSPACE) return data.focusedWorkspace
+  if (selectedWorkspace === ALL_WORKSPACES) return null
+  return selectedWorkspace
+}
+
+function boardMainCards(data: BoardSnapshot): ReviewCard[] {
+  return data.cards.filter(
+    (card) =>
+      !isRunTicketCard(card) &&
+      !card.historical &&
+      !card.lost &&
+      !isWorkspaceHidden(card.workspace, data.settings.hiddenWorkspaces)
+  )
+}
+
+function hostScopeEntries(
+  data: BoardSnapshot,
+  mainCards: readonly ReviewCard[],
+  runRows: readonly RunRow[]
+): HostScopeEntry[] {
+  const entries = new Map<string, HostScopeEntry>()
+  for (const host of data.hosts) {
+    entries.set(host.key, { key: host.key, name: host.name, kind: host.kind })
+  }
+  for (const card of mainCards) {
+    if (entries.has(card.env)) continue
+    entries.set(card.env, {
+      key: card.env,
+      name: card.hostName || card.env,
+      kind: card.env === 'local' ? 'local' : 'remote'
+    })
+  }
+  for (const row of runRows) {
+    if (entries.has(row.host)) continue
+    entries.set(row.host, {
+      key: row.host,
+      name: row.hostName || row.host,
+      kind: row.host === 'local' ? 'local' : 'remote'
+    })
+  }
+  return [...entries.values()]
+}
+
+function workspaceScopeEntries(
+  data: BoardSnapshot,
+  mainCards: readonly ReviewCard[],
+  runRows: readonly RunRow[],
+  host: string | undefined
+): WorkspaceScopeEntry[] {
+  const entries = new Map<string, WorkspaceScopeEntry>()
+  const add = (name: string, repo = ''): void => {
+    if (!name || entries.has(name)) return
+    entries.set(name, { value: name, name, repo })
+  }
+  if (!host) {
+    for (const workspace of data.workspaces) add(workspace.name, workspace.repo)
+  }
+  for (const card of mainCards) {
+    if (host && card.env !== host) continue
+    add(card.workspace, card.repo)
+  }
+  for (const row of runRows) {
+    if (host && row.host !== host) continue
+    add(row.workspaceName || row.workspace || '未分组工作区', row.projectName || row.project)
+  }
+  return [...entries.values()].sort((left, right) =>
+    left.name.localeCompare(right.name, 'zh-Hans-CN')
+  )
+}
+
+function scopeCounts(
+  mainCards: readonly ReviewCard[],
+  runRows: readonly RunRow[],
+  host: string | undefined,
+  workspace: string | null
+): ScopeCounts {
+  const visibleCards = mainCards.filter(
+    (card) => (!host || card.env === host) && (!workspace || card.workspace === workspace)
+  )
+  let pending = visibleCards.filter((card) => card.bucket === 'review').length
+  let working = visibleCards.filter((card) => card.bucket === 'working').length
+  for (const row of runRows) {
+    if (!runRowMatchesScope(row, { host, workspace: workspace || undefined })) continue
+    if (runRowIsPending(row)) pending += 1
+    else if (runRowIsWorking(row)) working += 1
+  }
+  return { pending, working }
+}
+
+function optionCountParts(counts: ScopeCounts, includeZero: boolean): string[] {
+  const parts: string[] = []
+  if (counts.pending > 0 || includeZero) parts.push(`待审 ${counts.pending}`)
+  if (counts.working > 0 || includeZero) parts.push(`运行 ${counts.working}`)
+  return parts
+}
+
+function optionCountText(counts: ScopeCounts, includeZero: boolean): string {
+  const parts = optionCountParts(counts, includeZero)
+  return parts.length > 0 ? `（${parts.join(' / ')}）` : ''
+}
 
 interface RunSelectionLike {
   key: string
@@ -86,10 +219,9 @@ const runBoard = atom<RunBoardSnapshot | null>('run-board-snapshot', null, {
   version: CACHE_VERSION,
   migrate: (value) => migrateCache(value)
 })
+const runBoardBase = atom<RunBoardSnapshot | null>(null)
 const runLoading = atom<boolean>(false)
 const runQuery = atom<string>('')
-const runHost = atom<string>(ALL)
-const runWorkspace = atom<string>(ALL)
 const runProject = atom<string>(ALL)
 const runAgent = atom<string>(ALL)
 const runStatus = atom<string>(ALL)
@@ -335,15 +467,22 @@ async function fetchRuns(force: boolean, limitOverride?: number, includeHistoryO
       const match = key.match(/^runcard::[^:]+::([^:]+)::/)
       if (match) priority.add(match[1])
     }
-    const current = read(runBoard)
+    const current = read(runBoardBase) ?? read(runBoard)
     if (current) {
       const boardSnap = read(board)
       const rows = buildRunRows(current, Date.now())
+      const selectedHost = read(hostFilter)
+      const selectedWorkspace = read(workspaceFilter)
       for (const row of rows) {
         if (
           runRowMatches(row, {
-            host: read(runHost),
-            workspace: read(runWorkspace),
+            host: scopeHostKey(selectedHost) ?? ALL,
+            workspace:
+              (boardSnap
+                ? effectiveWorkspaceName(boardSnap, selectedWorkspace)
+                : selectedWorkspace === ALL_WORKSPACES
+                  ? null
+                  : selectedWorkspace) ?? ALL,
             project: read(runProject),
             agent: read(runAgent),
             status: read(runStatus),
@@ -357,6 +496,7 @@ async function fetchRuns(force: boolean, limitOverride?: number, includeHistoryO
     if (priority.size > 0) input.priorityRunIds = [...priority]
     const next = await plugin.request('runs.list', input, { timeoutMs: 60000 })
     set(runBoard, next)
+    if (!query) set(runBoardBase, next)
   } catch (err) {
     const message = errorText(err)
     if (!/unknown[_\s-]?method/i.test(message)) {
@@ -403,6 +543,9 @@ function applyQuickView(view: QuickView): void {
   const next: QuickView = current === view ? 'all' : view
   set(quickView, next)
   set(runBadge, null)
+  set(runProject, ALL)
+  set(runAgent, ALL)
+  set(runQuery, '')
   if (next === 'urgent') {
     set(runSectionOpen, true)
     set(runStatus, 'urgent')
@@ -410,11 +553,21 @@ function applyQuickView(view: QuickView): void {
     set(notice, null)
   } else if (next === 'run-pending') {
     set(runSectionOpen, true)
-    set(runStatus, ALL)
+    set(runStatus, 'attention')
+    set(runShowHistory, false)
+    set(notice, null)
+  } else if (next === 'review') {
+    set(runSectionOpen, true)
+    set(runStatus, 'attention')
+    set(runShowHistory, false)
+    set(notice, null)
+  } else if (next === 'working') {
+    set(runSectionOpen, true)
+    set(runStatus, 'active')
     set(runShowHistory, false)
     set(notice, null)
   } else {
-    if (current === 'urgent' || current === 'run-pending') set(runStatus, ALL)
+    set(runStatus, ALL)
     set(runSectionOpen, false)
   }
 }
@@ -791,10 +944,6 @@ function sourceLabel(card: ReviewCard): string | null {
   return null
 }
 
-function isRunTicketCard(card: ReviewCard): boolean {
-  return card.source === 'task' || card.source === 'message' || card.source === 'run'
-}
-
 export function setup(ctx: PanelContext): void {
   set(quickView, 'all')
   set(runBadge, null)
@@ -810,7 +959,8 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('runs.doctor.done', (report) => set(runDoctorReport, report)))
   ctx.subscriptions.push(
     plugin.on('runs.changed', (snapshot) => {
-      set(runBoard, snapshot)
+      set(runBoardBase, snapshot)
+      if (!read(runQuery).trim()) set(runBoard, snapshot)
     })
   )
   ctx.subscriptions.push({
@@ -1692,13 +1842,35 @@ function scanSummaryText(
   return '尚未运行队列巡检'
 }
 
-function RunBoardSection({ data }: { data: BoardSnapshot }) {
-  const boardData = read(runBoard)
+function RunBoardSection({
+  data,
+  rows,
+  scopeHost,
+  scopeWorkspace,
+  hostSelectValue,
+  workspaceSelectValue,
+  hostSelectOptions,
+  workspaceSelectOptions,
+  mainUrgentCount,
+  otherUrgentCount
+}: {
+  data: BoardSnapshot
+  rows: RunRow[]
+  scopeHost: string | undefined
+  scopeWorkspace: string | null
+  hostSelectValue: string
+  workspaceSelectValue: string
+  hostSelectOptions: Array<{ value: string; label: string }>
+  workspaceSelectOptions: Array<{ value: string; label: string }>
+  mainUrgentCount: number
+  otherUrgentCount: number
+}) {
+  const displayedBoard = read(runBoard)
+  const baseBoard = read(runBoardBase)
   const loadingRuns = read(runLoading)
   const query = read(runQuery)
+  const boardData = query.trim() ? displayedBoard : (baseBoard ?? displayedBoard)
   const groupMode = read(runGroup)
-  const selectedHost = read(runHost)
-  const selectedWorkspace = read(runWorkspace)
   const selectedProject = read(runProject)
   const selectedAgent = read(runAgent)
   const selectedStatus = read(runStatus)
@@ -1710,58 +1882,58 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   const quick = read(quickView)
   const cleaning = read(runCleanBusy)
   const badgeFilter = read(runBadge)
-  const includeHistory =
-    (data.settings.showCompleted || read(runShowHistory)) && quick !== 'urgent' && quick !== 'run-pending'
+  const quickStatus =
+    quick === 'urgent'
+      ? 'urgent'
+      : quick === 'run-pending' || quick === 'review'
+        ? 'attention'
+        : quick === 'working'
+          ? 'active'
+          : null
+  const quickActive = quickStatus !== null
+  const includeHistory = (data.settings.showCompleted || read(runShowHistory)) && !quickActive
 
   const effective: RunBoardSnapshot = boardData || emptyRunBoardSnapshot(data.refreshedAt)
-  const rows = buildRunRows(effective, Date.now())
-  const historyCount = rows.filter((row) => row.section === 'history').length
-  const attentionCount = rows.filter((row) => row.section === 'attention').length
-  const blockedCount = rows.filter((row) => row.section !== 'history' && row.ticketStatus === 'blocked').length
-  const failedCount = rows.filter((row) => row.section !== 'history' && row.ticketStatus === 'failed').length
-  const overdueCount = rows.filter(
-    (row) => row.section !== 'history' && row.ticketStatus === 'overdue-pending'
-  ).length
-  const completedRows = rows.filter((row) => row.ticketStatus === 'completed')
-  const completedCount = completedRows.length
-  const activeCount = rows.filter(
-    (row) => row.section !== 'history' && ACTIVE_TASK_STATUSES.has(row.ticketStatus)
-  ).length
-  const runCount = effective.runs.length
-  const filteredRows = rows.filter((row) =>
+  const scopeRows = rows.filter((row) =>
+    runRowMatchesScope(row, { host: scopeHost, workspace: scopeWorkspace || undefined })
+  )
+  const headerRows = scopeRows.filter((row) =>
     runRowMatches(row, {
-      host: selectedHost,
-      workspace: selectedWorkspace,
-      project: selectedProject,
-      agent: selectedAgent,
-      status: selectedStatus,
-      query,
-      includeHistory
+      project: quickActive ? ALL : selectedProject,
+      agent: quickActive ? ALL : selectedAgent,
+      query: quickActive ? '' : query,
+      includeHistory: true
+    })
+  )
+  const headerVisibility = summarizeRunVisibility(headerRows)
+  const historyCount = headerVisibility.history.length
+  const attentionCount = headerVisibility.pending.length
+  const blockedCount = headerVisibility.blocked.length
+  const failedCount = headerVisibility.failed.length
+  const overdueCount = headerVisibility.overdue.length
+  const completedRows = headerVisibility.completed
+  const completedCount = completedRows.length
+  const activeCount = headerVisibility.active.length
+  const runCount = new Set(headerRows.map((row) => `${row.host}::${row.runId}`)).size
+  const filteredRows = scopeRows.filter((row) =>
+    runRowMatches(row, {
+      project: quickActive ? ALL : selectedProject,
+      agent: quickActive ? ALL : selectedAgent,
+      status: quickActive ? (quickStatus ?? ALL) : selectedStatus,
+      query: quickActive ? '' : query,
+      includeHistory: quickActive ? false : includeHistory
     })
   )
   const groups = groupRunRows(filteredRows, groupMode)
 
-  const hostOptions = [
-    { value: ALL, label: '全部主机' },
-    ...data.hosts.map((host) => ({ value: host.key, label: host.name }))
-  ]
-  const workspaceOptions = [
-    { value: ALL, label: '全部工作区' },
-    ...Array.from(
-      new Map(
-        [
-          ...effective.workspaces.map((ws) => [ws.id, ws.name] as const),
-          ...rows.filter((row) => row.workspace).map((row) => [row.workspace, row.workspaceName || row.workspace] as const)
-        ]
-      ).entries()
-    ).map(([value, label]) => ({ value, label }))
-  ]
   const projectOptions = [
     { value: ALL, label: '全部项目' },
     ...Array.from(
       new Map([
         ...effective.projects.map((project) => [project.id, project.name] as const),
-        ...rows.filter((row) => row.project).map((row) => [row.project, row.projectName || row.project] as const)
+        ...scopeRows
+          .filter((row) => row.project)
+          .map((row) => [row.project, row.projectName || row.project] as const)
       ]).entries()
     ).map(([value, label]) => ({ value, label }))
   ]
@@ -1770,7 +1942,9 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
     ...Array.from(
       new Map([
         ...effective.agents.map((agent) => [agent.id, agent.name || agent.id] as const),
-        ...rows.filter((row) => row.agent).map((row) => [row.agent, agentLabel(row.agent)] as const)
+        ...scopeRows
+          .filter((row) => row.agent)
+          .map((row) => [row.agent, agentLabel(row.agent)] as const)
       ]).entries()
     ).map(([value, label]) => ({ value, label }))
   ]
@@ -1817,6 +1991,34 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   const shownTasks = effective.runs.reduce((sum, run) => sum + run.tasks.length, 0)
   const shownMessages = effective.runs.reduce((sum, run) => sum + run.messages.length, 0)
   const shownWorkers = effective.runs.reduce((sum, run) => sum + run.workers.length, 0)
+  const statusSelectValue = quickStatus ?? selectedStatus
+  const leaveQuickForRunFilter = (): void => {
+    if (read(quickView) !== 'all') {
+      set(quickView, 'all')
+      set(runBadge, null)
+      set(runStatus, ALL)
+    }
+  }
+  const emptyTitle =
+    quick === 'urgent'
+      ? mainUrgentCount > 0
+        ? '当前范围没有紧急 Run / 工单'
+        : '当前范围没有紧急项'
+      : quick === 'run-pending' || quick === 'review'
+        ? '当前范围没有待处理的 Run / 工单'
+        : quick === 'working'
+          ? '当前范围没有运行中的 Run / 工单'
+          : '当前范围没有匹配的 Run / 工单'
+  const emptyDescription =
+    quick === 'urgent'
+      ? otherUrgentCount > 0
+        ? `其他范围还有 ${otherUrgentCount} 项紧急，可清除主机/工作区筛选查看全部。`
+        : '当前主机和工作区范围内没有阻塞、失败或到期复查项。'
+      : quick === 'run-pending' || quick === 'review'
+        ? '当前主机和工作区范围内没有需要处理的 Run / 工单；可清除范围筛选或运行队列巡检。'
+        : quick === 'working'
+          ? '当前主机和工作区范围内没有活动或待派发的 Run / 工单。'
+          : '可调整搜索词、主机/工作区/项目/Agent/状态筛选，或运行诊断与队列巡检。'
 
   return (
     <Stack gap="sm">
@@ -2063,6 +2265,7 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
           value={query}
           maxLength={500}
           onChange={(value) => {
+            leaveQuickForRunFilter()
             set(runQuery, value)
             if (searchTimer) clearTimeout(searchTimer)
             searchTimer = setTimeout(() => {
@@ -2078,18 +2281,24 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
           <Select
             label="Run 筛选主机"
             labelHidden
-            value={selectedHost}
-            options={hostOptions}
-            onChange={(value) => set(runHost, value)}
+            value={hostSelectValue}
+            options={hostSelectOptions}
+            onChange={(value) => {
+              set(hostFilter, value)
+              set(notice, null)
+            }}
           />
         </Box>
         <Box grow minWidth={0}>
           <Select
             label="Run 筛选工作区"
             labelHidden
-            value={selectedWorkspace}
-            options={workspaceOptions}
-            onChange={(value) => set(runWorkspace, value)}
+            value={workspaceSelectValue}
+            options={workspaceSelectOptions}
+            onChange={(value) => {
+              set(workspaceFilter, value)
+              set(notice, null)
+            }}
           />
         </Box>
         <Box grow minWidth={0}>
@@ -2098,7 +2307,10 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
             labelHidden
             value={selectedProject}
             options={projectOptions}
-            onChange={(value) => set(runProject, value)}
+            onChange={(value) => {
+              leaveQuickForRunFilter()
+              set(runProject, value)
+            }}
           />
         </Box>
         <Box grow minWidth={0}>
@@ -2107,16 +2319,20 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
             labelHidden
             value={selectedAgent}
             options={agentOptions}
-            onChange={(value) => set(runAgent, value)}
+            onChange={(value) => {
+              leaveQuickForRunFilter()
+              set(runAgent, value)
+            }}
           />
         </Box>
         <Box grow minWidth={0}>
           <Select
             label="Run 筛选状态"
             labelHidden
-            value={selectedStatus}
+            value={statusSelectValue}
             options={statusOptions}
             onChange={(value) => {
+              leaveQuickForRunFilter()
               set(runStatus, value)
               set(runBadge, badgeKeyForRunStatus(value))
             }}
@@ -2135,6 +2351,16 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
           />
         </Box>
       </Row>
+
+      {quickActive ? (
+        <Text size="xs" muted>
+          {quick === 'urgent'
+            ? `当前视图：本范围显示 ${filteredRows.length} 项紧急 Run / 工单 + ${mainUrgentCount} 项主区紧急卡片`
+            : quick === 'working'
+              ? `当前视图：本范围显示 ${filteredRows.length} 项活动 Run / 工单`
+              : `当前视图：本范围显示 ${filteredRows.length} 项待处理 Run / 工单`}
+        </Text>
+      ) : null}
 
       {completedCount > 0 ? (
         <Text size="xs" muted>
@@ -2158,8 +2384,8 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
       ) : groups.length === 0 ? (
         <EmptyState
           icon="layers"
-          title="当前范围没有匹配的 Run / 工单"
-          description="可调整搜索词、主机/工作区/项目/Agent/状态筛选，或运行诊断与队列巡检。"
+          title={emptyTitle}
+          description={emptyDescription}
         />
       ) : (
         <Stack gap="md">
@@ -2243,97 +2469,128 @@ export default function Panel() {
     error: null
   }
 
+  const runBoardSnap = read(runBoard)
+  const runBoardBaseSnap = read(runBoardBase) ?? runBoardSnap
+  const now = Date.now()
+  const runRowsVisibleBySettings = (snapshot: RunBoardSnapshot | null): RunRow[] =>
+    snapshot
+      ? buildRunRows(snapshot, now).filter(
+          (row) =>
+            !isWorkspaceHidden(
+              row.workspaceName || row.workspace,
+              data.settings.hiddenWorkspaces
+            )
+        )
+      : []
+  const allRunRows = runRowsVisibleBySettings(runBoardBaseSnap)
+  const currentRunQuery = read(runQuery).trim()
+  const listRunRows = currentRunQuery
+    ? runRowsVisibleBySettings(runBoardSnap)
+    : allRunRows
+  const mainCards = boardMainCards(data)
+  const hostEntries = hostScopeEntries(data, mainCards, allRunRows)
+  const validHostFilter = hostEntries.some((host) => host.key === selectedHost)
+    ? selectedHost
+    : ALL_HOSTS
+  const scopeHost = scopeHostKey(validHostFilter)
+  const workspaceEntries = workspaceScopeEntries(data, mainCards, allRunRows, scopeHost)
+  const validWorkspaceValues = new Set([
+    ALL_WORKSPACES,
+    FOCUSED_WORKSPACE,
+    ...workspaceEntries.map((workspace) => workspace.value)
+  ])
+  const validFilter = validWorkspaceValues.has(selectedWs) ? selectedWs : ALL_WORKSPACES
+  const effectiveWorkspace = effectiveWorkspaceName(data, validFilter)
+
   const hostOptions = [
-    { value: ALL_HOSTS, label: `全部主机（待审 ${data.counts.review} / 运行 ${data.counts.working}）` },
-    ...data.hosts.map((h) => {
-      const stats: string[] = []
-      if (h.reviewCount > 0) stats.push(`待审 ${h.reviewCount}`)
-      if (h.workingCount > 0) stats.push(`运行 ${h.workingCount}`)
-      if (h.error) stats.push('同步失败')
-      else if (h.syncing) stats.push('同步中')
-      else if (h.stale) stats.push('使用缓存')
-      const suffix = stats.length > 0 ? `（${stats.join(' / ')}）` : ''
-      return { value: h.key, label: `${h.name}${suffix}` }
+    {
+      value: ALL_HOSTS,
+      label: `全部主机${optionCountText(
+        scopeCounts(mainCards, allRunRows, undefined, effectiveWorkspace),
+        true
+      )}`
+    },
+    ...hostEntries.map((host) => {
+      const parts = optionCountParts(
+        scopeCounts(mainCards, allRunRows, host.key, effectiveWorkspace),
+        false
+      )
+      const meta = data.hosts.find((candidate) => candidate.key === host.key)
+      if (meta?.error) parts.push('同步失败')
+      else if (meta?.syncing) parts.push('同步中')
+      else if (meta?.stale) parts.push('使用缓存')
+      return {
+        value: host.key,
+        label: `${host.name}${parts.length > 0 ? `（${parts.join(' / ')}）` : ''}`
+      }
     })
   ]
-  const validHostFilter = hostOptions.some((o) => o.value === selectedHost) ? selectedHost : ALL_HOSTS
-  const hostScopedCards = (validHostFilter === ALL_HOSTS
-    ? data.cards
-    : data.cards.filter((c) => c.env === validHostFilter)
-  ).filter((c) => !c.historical)
-  const hostScopedWorkspaces =
-    validHostFilter === ALL_HOSTS
-      ? data.workspaces
-      : [...hostScopedCards.reduce((map, card) => {
-          const ws = map.get(card.workspace) ?? {
-            name: card.workspace,
-            repo: card.repo,
-            reviewCount: 0,
-            workingCount: 0
-          }
-          if (card.bucket === 'review') ws.reviewCount += 1
-          if (card.bucket === 'working') ws.workingCount += 1
-          map.set(card.workspace, ws)
-          return map
-        }, new Map<string, { name: string; repo: string; reviewCount: number; workingCount: number }>())
-          .values()]
-  const hostScopedReviewCount = hostScopedCards.filter((c) => c.bucket === 'review').length
-
   const wsOptions = [
     {
       value: ALL_WORKSPACES,
-      label: `全部工作区（待审 ${hostScopedCards.filter((c) => c.bucket === 'review').length} / 运行 ${
-        hostScopedCards.filter((c) => c.bucket === 'working').length
-      }）`
+      label: `全部工作区${optionCountText(
+        scopeCounts(mainCards, allRunRows, scopeHost, null),
+        true
+      )}`
     },
     {
       value: FOCUSED_WORKSPACE,
       label: data.focusedWorkspace ? `跟随当前工作区：${data.focusedWorkspace}` : '跟随当前工作区'
     },
-    ...hostScopedWorkspaces.map((w) => {
-      const stats: string[] = []
-      if (w.reviewCount > 0) stats.push(`待审 ${w.reviewCount}`)
-      if (w.workingCount > 0) stats.push(`运行 ${w.workingCount}`)
-      const suffix = stats.length > 0 ? `（${stats.join(' / ')}）` : ''
-      return { value: w.name, label: `${w.name}${suffix}` }
-    })
+    ...workspaceEntries.map((workspace) => ({
+      value: workspace.value,
+      label: `${workspace.name}${optionCountText(
+        scopeCounts(mainCards, allRunRows, scopeHost, workspace.value),
+        false
+      )}`
+    }))
   ]
 
-  const validFilter = wsOptions.some((o) => o.value === selectedWs) ? selectedWs : ALL_WORKSPACES
-  const effectiveWorkspace =
-    validFilter === FOCUSED_WORKSPACE
-      ? data.focusedWorkspace
-      : validFilter === ALL_WORKSPACES
-        ? null
-        : validFilter
-
-  const visibleCards = effectiveWorkspace
-    ? hostScopedCards.filter((c) => c.workspace === effectiveWorkspace)
-    : hostScopedCards
-
-  const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
-  const runReviewCards = reviewCards.filter(isRunTicketCard)
-  const mainReviewCards = reviewCards.filter((c) => !isRunTicketCard(c))
+  const hostScopedMainCards = mainCards.filter((card) => !scopeHost || card.env === scopeHost)
+  const visibleMainCards = effectiveWorkspace
+    ? hostScopedMainCards.filter((card) => card.workspace === effectiveWorkspace)
+    : hostScopedMainCards
+  const mainReviewCards = visibleMainCards.filter((card) => card.bucket === 'review')
   const botNeedsYouCards = mainReviewCards.filter((c) => c.source === 'bot-item')
   const sessionReviewCards = mainReviewCards.filter((c) => c.source !== 'bot-item')
-  const workingCards = visibleCards.filter((c) => c.bucket === 'working')
-  const mainWorkingCards = workingCards.filter((c) => !isRunTicketCard(c))
-  const doneCards = visibleCards.filter((c) => c.bucket === 'done')
-  const urgentCount = data.runSummary?.urgent ?? 0
+  const mainWorkingCards = visibleMainCards.filter((card) => card.bucket === 'working')
+  const doneCards = visibleMainCards.filter((card) => card.bucket === 'done')
+  const scopedRunRows = allRunRows.filter((row) =>
+    runRowMatchesScope(row, { host: scopeHost, workspace: effectiveWorkspace || undefined })
+  )
+  const scopedRunVisibility = summarizeRunVisibility(scopedRunRows)
+  const pendingRunRows = scopedRunVisibility.pending
+  const urgentRunRows = scopedRunVisibility.urgent
+  const workingRunRows = scopedRunVisibility.working
+  const urgentMainCards = mainReviewCards.filter(isUrgentReviewCard)
+  const urgentCount = urgentMainCards.length + urgentRunRows.length
+  const runPendingCount = pendingRunRows.length
+  const pendingCount = mainReviewCards.length + runPendingCount
+  const workingCount = mainWorkingCards.length + workingRunRows.length
+  const globalUrgentCount =
+    mainCards.filter((card) => card.bucket === 'review' && isUrgentReviewCard(card)).length +
+    allRunRows.filter(runRowIsUrgent).length
+  const otherUrgentCount = Math.max(0, globalUrgentCount - urgentCount)
+  const hostMainReviewCards = hostScopedMainCards.filter((card) => card.bucket === 'review')
+  const hostScopedReviewCount = effectiveWorkspace
+    ? hostMainReviewCards.filter((card) => card.workspace !== effectiveWorkspace).length
+    : hostMainReviewCards.length
   const quick = read(quickView)
   const cleaning = read(runCleanBusy)
-  const urgentMainCards = mainReviewCards.filter(
-    (card) =>
-      card.source === 'bot-item' ||
-      card.needsDecision ||
-      card.ticketStatus === 'blocked' ||
-      card.ticketStatus === 'failed' ||
-      card.ticketStatus === 'overdue-pending'
-  )
+  const showAllScope = (): void => {
+    set(hostFilter, ALL_HOSTS)
+    set(workspaceFilter, ALL_WORKSPACES)
+    set(notice, null)
+  }
   const showReviewSection = quick === 'all' || quick === 'review'
   const showWorkingSection = quick === 'all' || quick === 'working'
   const showUrgentSection = quick === 'urgent'
-  const showRunSection = quick === 'all' || quick === 'urgent' || quick === 'run-pending'
+  const showRunSection =
+    quick === 'all' ||
+    quick === 'review' ||
+    quick === 'urgent' ||
+    quick === 'run-pending' ||
+    quick === 'working'
   const showCompletedSection = quick === 'all' && data.settings.showCompleted
 
   return (
@@ -2343,48 +2600,47 @@ export default function Panel() {
           <Heading level={2}>审查看板</Heading>
           <Button
             size="xs"
-            tone={reviewCards.length > 0 ? 'warning' : 'success'}
+            tone={pendingCount > 0 ? 'warning' : 'success'}
             variant={quick === 'review' ? 'solid' : 'outline'}
-            tooltip={
-              runReviewCards.length > 0
-                ? `待审总数：待我审查 ${mainReviewCards.length} 条 + Run / 工单待处理 ${runReviewCards.length} 项`
-                : '聚焦展示待我审查列表（Bot Needs you + 待审卡片）'
-            }
+            tooltip={`待审总数：待我审查 ${mainReviewCards.length} 条 + Run / 工单待处理 ${runPendingCount} 项（与当前主机/工作区范围一致）`}
             onPress={() => applyQuickView('review')}
           >
-            待审 {reviewCards.length}
+            待审 {pendingCount}
           </Button>
-          {urgentCount > 0 ? (
+          <Text size="xs" muted>
+            待我审查 {mainReviewCards.length} + Run / 工单 {runPendingCount}
+          </Text>
+          {urgentCount > 0 || quick === 'urgent' ? (
             <Button
               size="xs"
               tone="danger"
               variant={quick === 'urgent' ? 'solid' : 'outline'}
-              tooltip="立即展示紧急项：自动展开 Run / 工单并筛选阻塞、失败、到期复查"
+              tooltip={`当前范围紧急项：主区 ${urgentMainCards.length} + Run / 工单 ${urgentRunRows.length}；自动展开并筛选阻塞、失败与到期复查（排除历史/失联/已确认/已清理）`}
               onPress={() => applyQuickView('urgent')}
             >
               紧急 {urgentCount}
             </Button>
           ) : null}
-          {runReviewCards.length > 0 ? (
+          {runPendingCount > 0 || quick === 'run-pending' ? (
             <Button
               size="xs"
               tone="warning"
               variant={quick === 'run-pending' ? 'solid' : 'outline'}
-              tooltip="自动展开 Run / 工单并显示当前待处理项（排除历史）"
+              tooltip={`当前范围有 ${runPendingCount} 项可展示的待处理 Run / 工单（排除历史/失联/已确认/已清理）`}
               onPress={() => applyQuickView('run-pending')}
             >
-              Run 待处理 {runReviewCards.length}
+              Run 待处理 {runPendingCount}
             </Button>
           ) : null}
-          {mainWorkingCards.length > 0 ? (
+          {workingCount > 0 || quick === 'working' ? (
             <Button
               size="xs"
               tone="accent"
               variant={quick === 'working' ? 'solid' : 'outline'}
-              tooltip="聚焦展示进行中列表"
+              tooltip={`当前范围进行中：对话 ${mainWorkingCards.length} + Run / 工单活动 ${workingRunRows.length}`}
               onPress={() => applyQuickView('working')}
             >
-              进行中 {mainWorkingCards.length}
+              进行中 {workingCount}
             </Button>
           ) : null}
           {quick !== 'all' ? (
@@ -2483,24 +2739,57 @@ export default function Panel() {
               显示全部
             </Button>
           </Row>
-          {urgentMainCards.length === 0 ? (
-            <Text size="xs" muted>
-              主区没有紧急卡片；下方「Run / 工单」已自动展开并筛选阻塞、失败与到期复查任务。
-            </Text>
-          ) : (
+          {urgentCount === 0 ? (
             <Stack gap="xs">
-              {urgentMainCards.map((card) =>
-                card.source === 'bot-item' ? (
-                  <BotNeedsYouCardView key={card.id} card={card} />
-                ) : (
-                  <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
-                )
-              )}
+              <Text size="xs" muted>
+                当前范围没有紧急项。
+              </Text>
+              {otherUrgentCount > 0 ? (
+                <Row gap="xs" align="center" wrap>
+                  <Text size="xs" muted>
+                    其他范围还有 {otherUrgentCount} 项紧急。
+                  </Text>
+                  <Button size="xs" variant="outline" onPress={showAllScope}>
+                    {`显示全部范围（${otherUrgentCount}）`}
+                  </Button>
+                </Row>
+              ) : null}
             </Stack>
+          ) : (
+            <>
+              {urgentMainCards.length > 0 ? (
+                <Stack gap="xs">
+                  {urgentMainCards.map((card) =>
+                    card.source === 'bot-item' ? (
+                      <BotNeedsYouCardView key={card.id} card={card} />
+                    ) : (
+                      <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
+                    )
+                  )}
+                </Stack>
+              ) : null}
+              {urgentMainCards.length === 0 && urgentRunRows.length > 0 ? (
+                <Text size="xs" muted>
+                  当前没有紧急对话卡片；下方「Run / 工单」已展开并显示 {urgentRunRows.length} 项紧急 Run / 工单。
+                </Text>
+              ) : null}
+              {urgentMainCards.length > 0 && urgentRunRows.length > 0 ? (
+                <Text size="xs" muted>
+                  下方「Run / 工单」另有 {urgentRunRows.length} 项紧急项。
+                </Text>
+              ) : null}
+              {urgentMainCards.length > 0 && urgentRunRows.length === 0 ? (
+                <Text size="xs" muted>
+                  下方「Run / 工单」当前范围没有紧急 Run / 工单。
+                </Text>
+              ) : null}
+            </>
           )}
-          <Text size="xs" muted>
-            Run / 工单已自动展开并切换到紧急筛选（阻塞 / 失败 / 到期复查，排除历史）。
-          </Text>
+          {urgentCount > 0 ? (
+            <Text size="xs" muted>
+              Run / 工单已自动展开并切换到紧急筛选（阻塞 / 失败 / 到期复查，排除历史）。
+            </Text>
+          ) : null}
         </Stack>
       ) : null}
 
@@ -2517,7 +2806,7 @@ export default function Panel() {
             </Row>
             <Text size="xs" muted>
               {mainReviewCards.length} 条
-              {runReviewCards.length > 0 ? ` · Run / 工单另 ${runReviewCards.length} 项` : ''}
+              {runPendingCount > 0 ? ` · Run / 工单另 ${runPendingCount} 项` : ''}
             </Text>
           </Row>
 
@@ -2536,8 +2825,10 @@ export default function Panel() {
               icon="check"
               title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
               description={
-                runReviewCards.length > 0
-                  ? `Run / 工单区域有 ${runReviewCards.length} 项待处理，展开下方「Run / 工单」查看。`
+                runPendingCount > 0
+                  ? quick === 'review'
+                    ? `Run / 工单区域有 ${runPendingCount} 项待处理，已展开下方「Run / 工单」并按当前范围筛选。`
+                    : `Run / 工单区域有 ${runPendingCount} 项待处理，展开下方「Run / 工单」查看。`
                   : effectiveWorkspace && hostScopedReviewCount > 0
                     ? `其他工作区还有 ${hostScopedReviewCount} 条待审查对话。`
                     : '助手回复或 Run 工单需要处理时会自动停在这里，直到你回复或手动点「确认完成」。'
@@ -2557,9 +2848,9 @@ export default function Panel() {
             </Stack>
           ) : null}
 
-          {mainReviewCards.length > 0 && runReviewCards.length > 0 ? (
+          {mainReviewCards.length > 0 && runPendingCount > 0 ? (
             <Text size="xs" muted>
-              Run / 工单区域另有 {runReviewCards.length} 项待处理，已归入下方独立区域，不混入主队列。
+              Run / 工单区域另有 {runPendingCount} 项待处理，已归入下方独立区域，不混入主队列。
             </Text>
           ) : null}
         </Stack>
@@ -2573,13 +2864,14 @@ export default function Panel() {
             <Heading level={3}>进行中</Heading>
             <Text size="xs" muted>
               {mainWorkingCards.length} 条
+              {workingRunRows.length > 0 ? ` · Run / 工单活动 ${workingRunRows.length} 项` : ''}
             </Text>
           </Row>
 
           {mainWorkingCards.length === 0 ? (
             <Text size="xs" muted>
-              {workingCards.length > 0
-                ? '当前没有正在运行的对话；Run / 工单执行进度见下方「Run / 工单」区域。'
+              {workingRunRows.length > 0
+                ? `当前没有正在运行的对话；Run / 工单有 ${workingRunRows.length} 项活动，见下方「Run / 工单」区域。`
                 : '当前没有正在运行的对话。'}
             </Text>
           ) : (
@@ -2599,17 +2891,30 @@ export default function Panel() {
           title="Run / 工单"
           description={
             quick === 'urgent'
-              ? '紧急筛选 · 仅显示阻塞 / 失败 / 到期复查（排除历史）'
-              : quick === 'run-pending'
-                ? '待处理筛选 · 排除历史记录'
-                : runReviewCards.length > 0
-                  ? `次级区域 · 待处理 ${runReviewCards.length} 项，仅显示当前活跃或近期 Run / 工单，历史默认折叠`
-                  : '次级区域 · 仅显示当前活跃或近期 Run / 工单，历史默认折叠'
+              ? `紧急筛选 · 当前范围显示 ${urgentRunRows.length} 项（阻塞 / 失败 / 到期复查，排除历史）`
+              : quick === 'run-pending' || quick === 'review'
+                ? `待处理筛选 · 当前范围显示 ${runPendingCount} 项（排除历史）`
+                : quick === 'working'
+                  ? `活动筛选 · 当前范围显示 ${workingRunRows.length} 项（待派发 / 就绪 / 已派发）`
+                  : runPendingCount > 0
+                    ? `次级区域 · 待处理 ${runPendingCount} 项，仅显示当前活跃或近期 Run / 工单，历史默认折叠`
+                    : '次级区域 · 仅显示当前活跃或近期 Run / 工单，历史默认折叠'
           }
           open={read(runSectionOpen)}
           onChange={(next) => set(runSectionOpen, next)}
         >
-          <RunBoardSection data={data} />
+          <RunBoardSection
+            data={data}
+            rows={listRunRows}
+            scopeHost={scopeHost}
+            scopeWorkspace={effectiveWorkspace}
+            hostSelectValue={validHostFilter}
+            workspaceSelectValue={validFilter}
+            hostSelectOptions={hostOptions}
+            workspaceSelectOptions={wsOptions}
+            mainUrgentCount={urgentMainCards.length}
+            otherUrgentCount={otherUrgentCount}
+          />
         </Collapsible>
       ) : null}
 

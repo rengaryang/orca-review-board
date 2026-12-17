@@ -3,7 +3,7 @@
 // (reassess question, replying to a message) call `orchestration send|reply`.
 import type { ReviewBucket, RawAgentState } from './protocol'
 
-export const PLUGIN_VERSION = '0.2.5'
+export const PLUGIN_VERSION = '0.2.6'
 export const SUPPORTED_SCHEMA_VERSION = 1
 export const PLUGIN_ENGINES = '>=1.4.248'
 export const MIN_ORCA_VERSION = '1.4.248'

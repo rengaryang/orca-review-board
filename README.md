@@ -1,8 +1,15 @@
-# Orca 对话审查看板（Review Board for Orca） v0.2.5
+# Orca 对话审查看板（Review Board for Orca） v0.2.6
 
 在 Orca 里同时跑多个 Agent 对话、编排子任务、Run/工单和 Bot 时，原生的完成状态只有一个绿勾：点进去看一眼未读就没了，或者刚切去别的工作区就忘了哪几个回复、阻塞工单或 Bot 待确认事项还没处理。
 
 **对话审查看板** 是一个纯本地运行的 Orca 原生插件，在右侧栏和底栏为你增加持久化的「待我审查 / 需要你确认」队列，把真正需要你本人拍板或验收的内容干净地收拢到一起。它同时支持本机与已配对的 SSH/远端 Orca 环境、Bot 对话、Run/工单、Bot Needs you 待确认事项、队列巡检与 Doctor 自检。
+
+### 0.2.6 主要变化（紧急 / 待审 / Run 待处理单一数据源，计数与筛选范围一致）
+
+- **统一可见集合单一数据源**：紧急、待审、Run 待处理、进行中与 Run / 工单头部徽章统一从 `buildRunRows` 的可见集合推导；历史、失联、已确认、已清理（dismissed）以及被裁剪/归为历史的旧 blocked/failed 任务不再计入，状态栏、`runSummary` 与队列巡检使用同一规则，不再出现顶部「紧急 20」而列表 0 行的虚高数字。
+- **工作区 / 主机筛选范围一致**：顶部徽章、主机与工作区下拉计数、Run / 工单头部徽章都按当前 `hostFilter` / `workspaceFilter` 计算；Run / 工单的主机与工作区筛选与顶部联动，不再各自为政。当前范围没有紧急项时不显示虚高的「紧急 20」；若其他范围仍有紧急项，紧急视图会明确提示「当前范围没有紧急项」与「其他范围还有 N 项紧急」，并提供一键「显示全部范围」。
+- **点击徽章显示数与数字一致**：顶部「待审」明确显示总数与分区（待我审查 X + Run / 工单 Y，且总数 == X + Y），点击后展示主区待审卡片与 Run / 工单待处理行；「Run 待处理」展示实际可展示的待处理 Run / 工单行；「紧急」展示主区紧急卡片 + 紧急 Run / 工单行（阻塞 / 失败 / 到期复查），并忽略 Run 区残留的项目 / Agent / 状态子筛选，确保点击后不会变成空列表。
+- **保留缓存 shown/total 提示**：缓存裁剪时仍显示「显示 X / 共 Y 个 Run、任务、消息、执行记录」，Run / 工单头部徽章与当前渲染行数、顶部数字保持一致；no-router Run 行与待回复消息计入待审 / Run 待处理，但不计入紧急。
 
 ### 0.2.5 主要变化（Bot 去处理就地反馈、Bot 完成自动归档与无 Router Run 行）
 
@@ -48,7 +55,7 @@
 ### 1. 对话三态：进行中 / 待我审查 / 已完成
 
 - **进行中**：正在运行，或正在等待下游子任务收尾的对话与 Bot 对话；Run/工单执行进度在独立次级区域展示。
-- **待我审查**：优先展示 Bot 提示给 owner 的 `Needs you` 待确认事项，其次是助手回复完成、遇到权限/决策阻塞（标红置顶「需你拍板」）的普通会话。当前活跃/近期 Run 工单阻塞、失败、到期复查与待回复消息计入待办/紧急并在独立 Run 区域展示，不混入主待审列表。
+- **待我审查**：优先展示 Bot 提示给 owner 的 `Needs you` 待确认事项，其次是助手回复完成、遇到权限/决策阻塞（标红置顶「需你拍板」）的普通会话。当前活跃/近期 Run 工单阻塞、失败、到期复查与待回复消息计入待办/紧急并在独立 Run 区域展示，不混入主待审列表。顶部「待审」按当前主机/工作区范围明确拆分为「待我审查 X + Run / 工单 Y」，且总数 == X + Y。
   - Bot 对话在助手正常回复完成（非 blocked/waiting、无活跃子任务）后自动归为已完成，不需要再手动确认；blocked/waiting 的 Bot 对话仍进入待我审查等待人拍板。
 - **已完成**：手动点「确认完成」后归档，默认完全隐藏，保持右侧栏零噪音（可在插件设置中随时打开查看或移回待审）。
 - 无论点开看多少次、展开详情或打开工作区，只要没回复也没手动确认完成，卡片不会消失。
@@ -62,7 +69,8 @@
 
 - 工单状态：`blocked`（提取 `blockedQuestion`，兼容 `问题：` 规则）、`ready`、`pending`（解析 `复查：YYYY-MM-DD` 并高亮过期）、`failed`、`dispatched`、`cancelled`、`completed`。
 - 未完成依赖直接展示；已完成工单按 Run / 项目 / 工作区 / Agent 分组统计。
-- Run / 工单收进独立可折叠次级区域：默认只展示当前活跃或近期需要处理的 Run/工单，旧 blocked/failed/completed/cancelled 默认折叠隐藏且不计入主视图待审/紧急与状态栏计数；支持「显示历史」或开启设置的「显示已完成」按需展开。区域标题行的待处理 / Run / 阻塞 / 失败 / 到期复查 / 已完成 / 活动徽章均可点击筛选（再次点击或「清除筛选」恢复全部），右侧提供与主头部一致的「清理」按钮，并在确认完成 / 回复消息 / 清理后即时同步列表与计数。
+- Run / 工单收进独立可折叠次级区域：默认只展示当前活跃或近期需要处理的 Run/工单，旧 blocked/failed/completed/cancelled 默认折叠隐藏且不计入主视图待审/紧急与状态栏计数；支持「显示历史」或开启设置的「显示已完成」按需展开。区域标题行的待处理 / Run / 阻塞 / 失败 / 到期复查 / 已完成 / 活动徽章与当前范围、列表实际行数一致，均可点击筛选（再次点击或「清除筛选」恢复全部）；右侧提供与主头部一致的「清理」按钮，并在确认完成 / 回复消息 / 清理后即时同步列表与计数。
+- 主机 / 工作区筛选作用于整张看板：顶部徽章、主机/工作区下拉计数、状态栏、`runSummary`、队列巡检、Run / 工单头部徽章与列表都使用同一可见集合（排除历史、失联、已确认、已清理），不会因 Run 区自身筛选不同步而显示空列表或把其他范围的数量算到当前范围。
 - 活跃/近期 Run 工单阻塞、失败、到期复查与待回复消息仍会计入待办/紧急、队列巡检与桌面通知，支持手动确认完成、移回待审、回复待处理消息；消息可处理判定综合 `read`、回复关系（线程/方向/时间）、任务与 Run 终态、本地确认状态，不只看 `thread_id`。
 - 没有绑定 Router 但仍有未完成任务、待回复消息或活跃 worker 的 Run 会生成可见的 Run 级「无 Router」行，支持详情、打开、确认完成、清理与状态筛选，并同步计入待处理/巡检/历史折叠；不会只出现在计数里却在列表中找不到。
 - 详情面板可看：完整 spec / result、执行者最近会话输出与 `worker-read` 历史分页、Router/Executor 往来消息（已读/未读、已送达/待送达、已回复/待回复与正文）。
@@ -167,7 +175,7 @@ orca plugin update rengaryang.review-board
 
 ## Quick Install (English)
 
-**Review Board for Orca** adds a persistent **Needs Review / Needs You** queue in Orca's right sidebar and status bar across local and paired SSH/remote Orca environments. The main queue is aligned with Bot: Bot `needs_you` items come first, followed by session/Bot conversation reviews and active work. Run/ticket details live in a collapsible secondary area; old history is hidden and excluded from main counts by default. Background refresh rotates paired hosts with 60s caches, stale-on-slow behavior, per-call budget clamping and a shared CLI concurrency gate, while Run collection only details active/recent runs and caches Bot Needs you per bot. Queue scanning with deduped notifications, Doctor self-check, history/messages, and searchable/grouped cache previews remain available.
+**Review Board for Orca** adds a persistent **Needs Review / Needs You** queue in Orca's right sidebar and status bar across local and paired SSH/remote Orca environments. The main queue is aligned with Bot: Bot `needs_you` items come first, followed by session/Bot conversation reviews and active work. Run/ticket details live in a collapsible secondary area; old history, lost items, confirmed items and cleaned items are hidden and excluded from every count by default, and all top badges, dropdown counts, Run header badges, status bar, scan and `runSummary` are derived from the same visible row set scoped to the current host/workspace filter. Background refresh rotates paired hosts with 60s caches, stale-on-slow behavior, per-call budget clamping and a shared CLI concurrency gate, while Run collection only details active/recent runs and caches Bot Needs you per bot. Queue scanning with deduped notifications, Doctor self-check, history/messages, and searchable/grouped cache previews remain available.
 
 No `npx` or build step required (Orca `>= 1.4.248`). Either ask any agent inside Orca:
 

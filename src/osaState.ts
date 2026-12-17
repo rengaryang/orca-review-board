@@ -849,63 +849,75 @@ export function buildScanItems(
     historyMaxAgeMs,
     lostGraceMs
   )
-  const items: ScanItem[] = []
+  const confirmedIds: string[] = [...(snapshot.confirmedIds || [])]
+  const dismissedIds: string[] = [...(snapshot.dismissedIds || [])]
   for (const descriptor of descriptors) {
-    if (descriptor.desiredBucket !== 'review') continue
-    if (descriptor.historical) continue
     const local = localRecords[descriptor.id]
-    if (local?.manualConfirmed && local.fingerprint === descriptor.fingerprint) continue
-    const detail = descriptor.preview.replace(/\s+/g, ' ').trim().slice(0, 180)
-    const title = descriptor.runName && descriptor.runName !== descriptor.title
-      ? `${descriptor.runName} · ${descriptor.title}`
-      : descriptor.title
-    if (descriptor.ticketStatus === 'blocked') {
+    if (!local) continue
+    if (local.fingerprint && local.fingerprint !== descriptor.fingerprint) continue
+    if (local.dismissedAt) dismissedIds.push(descriptor.id)
+    else if (local.manualConfirmed && local.bucket === 'done') confirmedIds.push(descriptor.id)
+  }
+  const rows = buildRunRows(
+    { ...snapshot, confirmedIds, dismissedIds },
+    now,
+    historyMaxAgeMs,
+    lostGraceMs
+  )
+  const items: ScanItem[] = []
+  for (const row of rows) {
+    if (!runRowIsPending(row)) continue
+    const detail = row.summary.replace(/\s+/g, ' ').trim().slice(0, 180)
+    const title = row.runName && row.runName !== row.title
+      ? `${row.runName} · ${row.title}`
+      : row.title
+    if (row.ticketStatus === 'blocked') {
       items.push({
         kind: 'blocked',
-        key: descriptor.id,
-        host: descriptor.host,
-        runId: descriptor.runId,
-        taskId: descriptor.taskId,
+        key: row.id,
+        host: row.host,
+        runId: row.runId,
+        taskId: row.taskId,
         title,
         detail
       })
-    } else if (descriptor.ticketStatus === 'failed') {
+    } else if (row.ticketStatus === 'failed') {
       items.push({
         kind: 'failed',
-        key: descriptor.id,
-        host: descriptor.host,
-        runId: descriptor.runId,
-        taskId: descriptor.taskId,
+        key: row.id,
+        host: row.host,
+        runId: row.runId,
+        taskId: row.taskId,
         title,
         detail: detail || '任务状态为 failed'
       })
-    } else if (descriptor.ticketStatus === 'overdue-pending') {
+    } else if (row.ticketStatus === 'overdue-pending') {
       items.push({
         kind: 'overdue-pending',
-        key: descriptor.id,
-        host: descriptor.host,
-        runId: descriptor.runId,
-        taskId: descriptor.taskId,
+        key: row.id,
+        host: row.host,
+        runId: row.runId,
+        taskId: row.taskId,
         title,
-        detail: detail || `复查日期 ${descriptor.reviewDate || ''} 已过`
+        detail: detail || `复查日期 ${row.reviewDate || ''} 已过`
       })
-    } else if (descriptor.ticketStatus === 'unanswered') {
+    } else if (row.ticketStatus === 'unanswered') {
       items.push({
         kind: 'unanswered',
-        key: descriptor.id,
-        host: descriptor.host,
-        runId: descriptor.runId,
-        ...(descriptor.taskId ? { taskId: descriptor.taskId } : {}),
-        ...(descriptor.messageId ? { messageId: descriptor.messageId } : {}),
+        key: row.id,
+        host: row.host,
+        runId: row.runId,
+        ...(row.taskId ? { taskId: row.taskId } : {}),
+        ...(row.messageId ? { messageId: row.messageId } : {}),
         title,
         detail
       })
-    } else if (descriptor.ticketStatus === 'no-router') {
+    } else if (row.ticketStatus === 'no-router') {
       items.push({
         kind: 'no-router',
-        key: descriptor.id,
-        host: descriptor.host,
-        runId: descriptor.runId,
+        key: row.id,
+        host: row.host,
+        runId: row.runId,
         title,
         detail: 'Run 没有绑定 Router'
       })
@@ -1200,6 +1212,98 @@ export function buildRunRows(
   }
   return rows
 }
+
+export const URGENT_RUN_TICKET_STATUSES = new Set(['blocked', 'failed', 'overdue-pending'])
+
+export function runRowIsPending(row: RunRow): boolean {
+  return row.section === 'attention' && !row.confirmed && !row.lost
+}
+
+export function runRowIsWorking(row: RunRow): boolean {
+  return row.section === 'working' && !row.confirmed && !row.lost
+}
+
+export function runRowIsVisible(row: RunRow): boolean {
+  return runRowIsPending(row) || runRowIsWorking(row)
+}
+
+export function runRowIsUrgent(row: RunRow): boolean {
+  return runRowIsPending(row) && URGENT_RUN_TICKET_STATUSES.has(row.ticketStatus)
+}
+
+export function runRowMatchesScope(
+  row: RunRow,
+  scope: { host?: string; workspace?: string }
+): boolean {
+  if (scope.host && scope.host !== '__all__' && row.host !== scope.host) return false
+  if (scope.workspace && scope.workspace !== '__all__') {
+    const candidates = [row.workspace, row.workspaceName].filter(Boolean)
+    if (!candidates.includes(scope.workspace)) return false
+  }
+  return true
+}
+
+export interface RunVisibility {
+  rows: RunRow[]
+  visible: RunRow[]
+  pending: RunRow[]
+  urgent: RunRow[]
+  working: RunRow[]
+  active: RunRow[]
+  blocked: RunRow[]
+  failed: RunRow[]
+  overdue: RunRow[]
+  unanswered: RunRow[]
+  noRouter: RunRow[]
+  completed: RunRow[]
+  history: RunRow[]
+}
+
+export function summarizeRunVisibility(rows: readonly RunRow[]): RunVisibility {
+  const list = [...rows]
+  const pending = list.filter(runRowIsPending)
+  const working = list.filter(runRowIsWorking)
+  return {
+    rows: list,
+    visible: list.filter(runRowIsVisible),
+    pending,
+    urgent: list.filter(runRowIsUrgent),
+    working,
+    active: working.filter((row) => ACTIVE_TASK_STATUSES.has(row.ticketStatus)),
+    blocked: pending.filter((row) => row.ticketStatus === 'blocked'),
+    failed: pending.filter((row) => row.ticketStatus === 'failed'),
+    overdue: pending.filter((row) => row.ticketStatus === 'overdue-pending'),
+    unanswered: pending.filter((row) => row.ticketStatus === 'unanswered'),
+    noRouter: pending.filter((row) => row.ticketStatus === 'no-router'),
+    completed: list.filter((row) => row.ticketStatus === 'completed' && !row.lost),
+    history: list.filter((row) => row.section === 'history')
+  }
+}
+
+export function buildRunVisibility(
+  snapshot: RunBoardSnapshot,
+  now: number | Date = Date.now(),
+  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS,
+  lostGraceMs: number = RUN_LOST_GRACE_MS
+): RunVisibility {
+  return summarizeRunVisibility(buildRunRows(snapshot, now, historyMaxAgeMs, lostGraceMs))
+}
+
+export function isRunTicketCard(card: Pick<ReviewCard, 'source'>): boolean {
+  return card.source === 'task' || card.source === 'message' || card.source === 'run'
+}
+
+export function isUrgentReviewCard(
+  card: Pick<ReviewCard, 'source' | 'needsDecision' | 'ticketStatus' | 'overdue'>
+): boolean {
+  return (
+    card.source === 'bot-item' ||
+    card.needsDecision === true ||
+    card.overdue === true ||
+    URGENT_RUN_TICKET_STATUSES.has(card.ticketStatus || '')
+  )
+}
+
 export interface RunFilter {
   host?: string
   workspace?: string
@@ -1211,19 +1315,16 @@ export interface RunFilter {
 }
 
 export function runRowMatches(row: RunRow, filter: RunFilter): boolean {
-  if (filter.host && filter.host !== '__all__' && row.host !== filter.host) return false
-  if (filter.workspace && filter.workspace !== '__all__' && row.workspace !== filter.workspace) return false
+  if (!runRowMatchesScope(row, { host: filter.host, workspace: filter.workspace })) return false
   if (filter.project && filter.project !== '__all__' && row.project !== filter.project) return false
   if (filter.agent && filter.agent !== '__all__' && row.agent !== filter.agent) return false
   if (filter.status && filter.status !== '__all__') {
     if (filter.status === 'attention') {
-      if (row.section !== 'attention') return false
+      if (!runRowIsPending(row)) return false
     } else if (filter.status === 'active') {
-      if (row.section === 'history') return false
-      if (!ACTIVE_TASK_STATUSES.has(row.ticketStatus)) return false
+      if (!runRowIsWorking(row) || !ACTIVE_TASK_STATUSES.has(row.ticketStatus)) return false
     } else if (filter.status === 'urgent') {
-      if (row.section === 'history') return false
-      if (!['blocked', 'failed', 'overdue-pending'].includes(row.ticketStatus)) return false
+      if (!runRowIsUrgent(row)) return false
     } else if (row.ticketStatus !== filter.status) {
       return false
     }

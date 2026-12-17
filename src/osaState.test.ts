@@ -30,7 +30,9 @@ import {
   runMessageCardId,
   runNoRouterCardId,
   runRowMatches,
+  runRowMatchesScope,
   runTaskCardId,
+  summarizeRunVisibility,
   summarizeScanItems
 } from './osaState'
 import { LOCAL_HOST_INFO } from './orcaCli'
@@ -1044,6 +1046,128 @@ describe('Run board queries, grouping and cache helpers', () => {
     assert.equal(items.some((item) => item.taskId === 't_old_blocked'), false)
     assert.equal(items.some((item) => item.taskId === 't_old_failed'), false)
     assert.equal(items.some((item) => item.taskId === 't_new_blocked'), true)
+  })
+
+  test('visible Run visibility excludes lost, historical, confirmed and dismissed rows and matches scan', () => {
+    const DAY = 24 * 60 * 60 * 1000
+    const recent = new Date(NOW - 10 * 60 * 1000).toISOString()
+    const old = new Date(NOW - 5 * DAY).toISOString()
+    const lostAt = new Date(NOW - 2 * 60 * 60 * 1000).toISOString()
+    const lostRun = run({
+      runId: 'run_lost',
+      updatedAt: lostAt,
+      tasks: [
+        task({
+          id: 't_lost',
+          runId: 'run_lost',
+          status: 'blocked',
+          result: '问题：还要继续吗？',
+          dispatchId: 'ctx_lost',
+          updatedAt: lostAt
+        })
+      ],
+      workers: [
+        worker({
+          taskId: 't_lost',
+          dispatchId: 'ctx_lost',
+          state: 'stopped',
+          liveness: 'exited',
+          updatedAt: lostAt
+        })
+      ]
+    })
+    const oldRun = run({
+      runId: 'run_old',
+      updatedAt: old,
+      tasks: [
+        task({
+          id: 't_old',
+          runId: 'run_old',
+          status: 'blocked',
+          result: '问题：旧问题？',
+          updatedAt: old
+        })
+      ],
+      workers: []
+    })
+    const mainRun = run({
+      runId: 'run_main',
+      updatedAt: recent,
+      tasks: [
+        task({
+          id: 't_blocked',
+          runId: 'run_main',
+          status: 'blocked',
+          result: '问题：当前问题？',
+          dispatchId: 'ctx_blocked',
+          updatedAt: recent
+        }),
+        task({
+          id: 't_failed',
+          runId: 'run_main',
+          status: 'failed',
+          result: 'boom',
+          dispatchId: 'ctx_failed',
+          updatedAt: recent
+        }),
+        task({
+          id: 't_confirmed',
+          runId: 'run_main',
+          status: 'blocked',
+          result: '问题：已确认？',
+          dispatchId: 'ctx_confirmed',
+          updatedAt: recent
+        }),
+        task({
+          id: 't_dismissed',
+          runId: 'run_main',
+          status: 'blocked',
+          result: '问题：已清理？',
+          dispatchId: 'ctx_dismissed',
+          updatedAt: recent
+        })
+      ],
+      workers: [worker({ taskId: 't_blocked', dispatchId: 'ctx_blocked', liveness: 'live' })],
+      messages: [
+        message({
+          id: 'msg_open',
+          to: 'run:run_main',
+          taskId: 't_blocked',
+          dispatchId: 'ctx_blocked',
+          createdAt: recent
+        })
+      ]
+    })
+    const snapshot: RunBoardSnapshot = {
+      ...emptyRunBoardSnapshot(NOW),
+      runs: [lostRun, oldRun, mainRun],
+      workspaces,
+      projects,
+      confirmedIds: [runTaskCardId('local', 'run_main', 't_confirmed')],
+      dismissedIds: [runTaskCardId('local', 'run_main', 't_dismissed')]
+    }
+    const rows = buildRunRows(snapshot, NOW)
+    const visibility = summarizeRunVisibility(rows)
+    assert.equal(visibility.pending.length, 3, 'blocked + failed + unanswered')
+    assert.equal(visibility.urgent.length, 2, 'blocked + failed')
+    assert.equal(visibility.blocked.length, 1)
+    assert.equal(visibility.failed.length, 1)
+    assert.equal(visibility.unanswered.length, 1)
+    assert.equal(visibility.pending.some((row) => row.lost || row.confirmed), false)
+    assert.equal(visibility.pending.some((row) => row.id.includes('t_old')), false)
+    assert.equal(visibility.pending.some((row) => row.id.includes('t_dismissed')), false)
+
+    const scanKeys = buildScanItems(snapshot, NOW, {}).map((item) => item.key).sort()
+    assert.deepEqual(
+      scanKeys,
+      visibility.pending.map((row) => row.id).sort(),
+      'scan and visible Run rows must share one source'
+    )
+    assert.equal(runRowMatchesScope(visibility.pending[0], { workspace: '前端改版' }), true)
+    assert.equal(runRowMatchesScope(visibility.pending[0], { workspace: 'wt-1' }), true)
+    assert.equal(runRowMatchesScope(visibility.pending[0], { workspace: '其他工作区' }), false)
+    assert.equal(runRowMatchesScope(visibility.pending[0], { host: 'local' }), true)
+    assert.equal(runRowMatchesScope(visibility.pending[0], { host: 'cndev' }), false)
   })
 
   test('local confirmation/dismissal state moves rows out of attention and supports attention/active filters', () => {
