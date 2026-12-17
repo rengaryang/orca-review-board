@@ -75,6 +75,7 @@ interface RunActionFeedback {
   text: string
 }
 const runActionFeedback = atom<Record<string, RunActionFeedback>>({})
+const botOpenFeedback = atom<Record<string, RunActionFeedback>>({})
 const expandedId = atom<string | null>(null)
 const expandedUpdatedAt = atom<number>(0)
 const expandedText = atom<string>('')
@@ -136,6 +137,21 @@ function setRunActionFeedback(key: string, feedback: RunActionFeedback | null): 
     else delete next[key]
     return next
   })
+}
+
+function setBotOpenFeedback(id: string, feedback: RunActionFeedback | null): void {
+  update(botOpenFeedback, (prev) => {
+    const next = { ...prev }
+    if (feedback) next[id] = feedback
+    else delete next[id]
+    return next
+  })
+}
+
+function botOpenFeedbackTone(ok: boolean, text: string): RunActionFeedbackTone {
+  const nonFatal = /headless|无本机窗口|无法在本机显示|无法在本机打开|未获得焦点/.test(text)
+  if (ok) return nonFatal ? 'warning' : 'success'
+  return nonFatal ? 'warning' : 'danger'
 }
 
 interface RunActionBusyState {
@@ -242,6 +258,14 @@ function syncScopeSetting(snap: BoardSnapshot): void {
 }
 
 function reconcileTransientUi(snap: BoardSnapshot): void {
+  const openFeedback = read(botOpenFeedback)
+  const liveCardIds = new Set(snap.cards.map((card) => card.id))
+  const keptFeedback = Object.fromEntries(
+    Object.entries(openFeedback).filter(([cardId]) => liveCardIds.has(cardId))
+  )
+  if (Object.keys(keptFeedback).length !== Object.keys(openFeedback).length) {
+    set(botOpenFeedback, keptFeedback)
+  }
   const repId = read(replyingId)
   if (repId) {
     const card = snap.cards.find((c) => c.id === repId)
@@ -517,6 +541,21 @@ async function handleOpen(id: string): Promise<void> {
     set(notice, { tone: 'danger', text: `打开工作区失败：${errorText(err)}` })
   } finally {
     setBusy(id, false)
+  }
+}
+
+async function handleBotOpen(card: ReviewCard): Promise<void> {
+  if (read(busyIds)[card.id]) return
+  setBusy(card.id, true)
+  setBotOpenFeedback(card.id, null)
+  try {
+    const res = await plugin.request('card.open', { id: card.id })
+    const text = res.message || (res.ok ? '已打开 Bot 对话；请在对话中回复确认' : '打开 Bot 对话失败')
+    setBotOpenFeedback(card.id, { tone: botOpenFeedbackTone(res.ok, text), text })
+  } catch (err) {
+    setBotOpenFeedback(card.id, { tone: 'danger', text: `打开 Bot 对话失败：${errorText(err)}` })
+  } finally {
+    setBusy(card.id, false)
   }
 }
 
@@ -1035,6 +1074,7 @@ function RunDetailView({ selection }: { selection: RunSelectionLike }) {
 function BotNeedsYouCardView({ card }: { card: ReviewCard }) {
   const isBusy = Boolean(read(busyIds)[card.id])
   const isExpanded = Boolean(read(runExpanded)[card.id])
+  const feedback = read(botOpenFeedback)[card.id]
   const decisions = card.questionDecisions || []
   const questionText = card.questionText || card.questionGist || ''
   const gist = card.questionGist || card.questionText || ''
@@ -1105,9 +1145,9 @@ function BotNeedsYouCardView({ card }: { card: ReviewCard }) {
           variant="solid"
           icon="open-external"
           disabled={isBusy}
-          onPress={() => handleOpen(card.id)}
+          onPress={() => void handleBotOpen(card)}
         >
-          去处理
+          {isBusy ? '打开中…' : '去处理'}
         </Button>
         <Button size="xs" variant="ghost" onPress={() => toggleRunExpanded(card.id)}>
           {isExpanded ? '收起详情' : '详情'}
@@ -1116,6 +1156,22 @@ function BotNeedsYouCardView({ card }: { card: ReviewCard }) {
           在 Bot 对话中回复/处理后，下一次刷新会自动消失
         </Text>
       </Row>
+      {feedback ? (
+        <Callout
+          tone={feedback.tone}
+          icon={
+            feedback.tone === 'danger'
+              ? 'error'
+              : feedback.tone === 'success'
+                ? 'check'
+                : feedback.tone === 'warning'
+                  ? 'warning'
+                  : 'info'
+          }
+        >
+          <Text size="xs">{feedback.text}</Text>
+        </Callout>
+      ) : null}
       {isExpanded ? (
         <Box direction="column" gap="xs" padding="xs" background="muted" radius="sm">
           {card.questionGist && card.questionText && card.questionGist !== card.questionText ? (
@@ -2289,7 +2345,11 @@ export default function Panel() {
             size="xs"
             tone={reviewCards.length > 0 ? 'warning' : 'success'}
             variant={quick === 'review' ? 'solid' : 'outline'}
-            tooltip="聚焦展示待我审查列表（Bot Needs you + 待审卡片）"
+            tooltip={
+              runReviewCards.length > 0
+                ? `待审总数：待我审查 ${mainReviewCards.length} 条 + Run / 工单待处理 ${runReviewCards.length} 项`
+                : '聚焦展示待我审查列表（Bot Needs you + 待审卡片）'
+            }
             onPress={() => applyQuickView('review')}
           >
             待审 {reviewCards.length}
@@ -2457,6 +2517,7 @@ export default function Panel() {
             </Row>
             <Text size="xs" muted>
               {mainReviewCards.length} 条
+              {runReviewCards.length > 0 ? ` · Run / 工单另 ${runReviewCards.length} 项` : ''}
             </Text>
           </Row>
 

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "review-board",
   "name": "对话审查看板",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "把助手已回复的对话、Run/工单与 Bot Needs you 待确认事项留在「待我审查」中间态，直到你回复或手动确认完成；支持本机与已配对 SSH/远端环境、Bot 对话、Run/工单状态与消息、队列巡检通知、Doctor 自检、执行历史与分组搜索缓存；主视图与 Bot 对齐，失联/陈旧工单自动归档并支持一键清理，顶部徽章可点击跳转筛选，历史 Run/工单默认折叠且不刷屏。",
   "license": "MIT",
   "repository": "https://github.com/rengaryang/orca-review-board",

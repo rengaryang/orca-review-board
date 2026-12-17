@@ -2,6 +2,7 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BoardHost, BoardSnapshot, LiveSession } from './protocol'
 import {
   LOCAL_HOST_INFO,
+  type BotChatFocusResult,
   type FocusNativeChatOptions,
   type HostDiscovery,
   type HostRead,
@@ -93,6 +94,7 @@ function makeMockCli(
     remote?: Record<string, (host: BoardHost, opts: ReadOptions) => HostRead | Promise<HostRead>>
     onLocalRead?: (opts: ReadOptions) => void
     onRemoteRead?: (host: BoardHost, opts: ReadOptions) => void
+    botFocus?: (botName: string, sessionId: string, env?: string) => BotChatFocusResult | Promise<BotChatFocusResult>
   } = {}
 ): OrcaCliAdapter & {
   sentReplies: { id: string; text: string; env?: string }[]
@@ -140,6 +142,7 @@ function makeMockCli(
     },
     async focusBotChat(botName, sessionId, env) {
       focusedBots.push({ botName, sessionId, env })
+      if (options.botFocus) return options.botFocus(botName, sessionId, env)
       return { ok: true }
     },
     async focusNativeChatTab(title, tabOptions) {
@@ -394,12 +397,12 @@ test('merges paired hosts, isolates env ids, warns on failed hosts, and routes r
   const snap = await worker.request('board.get', { refresh: true })
 
   assert.equal(snap.error, null)
-  assert.equal(snap.counts.review, 2)
+  assert.equal(snap.counts.review, 1)
   const remoteCard = snap.cards.find((c) => c.id === 'cndev::r1')!
   assert.equal(remoteCard.env, 'cndev')
   assert.equal(remoteCard.hostName, 'cndev')
   assert.equal(remoteCard.isBotChat, true)
-  assert.equal(remoteCard.bucket, 'review')
+  assert.equal(remoteCard.bucket, 'done')
   const localCard = snap.cards.find((c) => c.id === 'local::l1')!
   assert.equal(localCard.env, 'local')
   assert.equal(localCard.hostName, '本机')
@@ -959,5 +962,198 @@ test('background refreshes rotate four remote hosts one at a time with a widened
     finalSnap.warnings.some((warning) => warning.includes('同步失败') || warning.includes('5 秒')),
     false
   )
+  await worker.deactivate()
+})
+
+function botNeedsYouItemFixture(number: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    number,
+    title: `待确认 ${number}`,
+    description: `这是第 ${number} 项待确认事项的说明。`,
+    status: 'needs_you',
+    chat: { id: '7b0176d7-0ef0-4e88-b845-e5cce51657e0', kind: 'home', title: 'Home' },
+    question: {
+      eventId: `e${number}`,
+      text: `是否处理第 ${number} 项？`,
+      gist: `处理 ${number}？`,
+      decisions: [{ question: `是否处理第 ${number} 项？`, replies: [{ label: '处理', recommended: true }] }]
+    },
+    owner: { name: 'mac-work' },
+    assignee: { name: 'mac-work' },
+    lastActivityAt: 1797000000000 + number,
+    updatedAt: 1797000000000 + number,
+    createdAt: 1797000000000,
+    ...overrides
+  }
+}
+
+test('Bot Needs you card.open reports opened/located states, remote headless and missing-item errors', async () => {
+  const homeId = '7b0176d7-0ef0-4e88-b845-e5cce51657e0'
+  const homeSession = makeSession(`local::${homeId}`, {
+    sessionId: homeId,
+    env: 'local',
+    workspace: 'mac-work',
+    repo: 'Bots',
+    botName: 'mac-work',
+    isBotChat: true,
+    rawState: 'done',
+    lastAssistantMessage: '已完成本轮处理。',
+    updatedAt: 2_000
+  })
+  const sessionsRef: { list: LiveSession[] } = { list: [homeSession] }
+  let localFocus: BotChatFocusResult = { ok: true, focused: true, title: 'Home' }
+  const cli = makeMockCli(sessionsRef, {
+    discovery: { hosts: [LOCAL_HOST_INFO, makeRemoteHost('cndev')], warnings: [] },
+    remote: {
+      cndev: (host) => ({
+        host,
+        ok: true,
+        sessions: [
+          makeSession('cndev::remote-bot', {
+            env: 'cndev',
+            sessionId: 'remote-bot',
+            workspace: 'cndev-work',
+            repo: 'Bots',
+            botName: 'cndev-work',
+            isBotChat: true,
+            rawState: 'done',
+            updatedAt: 2_100
+          })
+        ]
+      })
+    },
+    botFocus: (_botName, _sessionId, env) =>
+      env === 'cndev'
+        ? { ok: false, focused: false, headless: true, title: '远端构建对话', error: '远端环境无本机窗口（headless）' }
+        : localFocus
+  })
+  workerModule.__setCliAdapterForTests(cli)
+
+  const macItems: Record<string, unknown>[] = [
+    botNeedsYouItemFixture(60),
+    botNeedsYouItemFixture(62, { chat: {} })
+  ]
+  const cndevItems: Record<string, unknown>[] = [
+    botNeedsYouItemFixture(61, {
+      chat: { id: 'chat-remote-61', kind: 'task', title: '远端构建对话' },
+      owner: { name: 'cndev-work' }
+    })
+  ]
+  const runner: BotNeedsYouRunner = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return {
+        ok: true,
+        result: {
+          bots: [
+            { name: 'mac-work', agent: 'codex' },
+            { name: 'cndev-work', agent: 'omp', server: { on: 'cndev' } }
+          ]
+        }
+      }
+    }
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+      const botIndex = args.indexOf('--bot')
+      const bot = botIndex >= 0 ? args[botIndex + 1] : ''
+      return { ok: true, result: { items: bot === 'mac-work' ? macItems : cndevItems } }
+    }
+    return { ok: false, error: `unexpected ${args.join(' ')}` }
+  }
+  workerModule.__setBotNeedsYouClientForTests(new BotNeedsYouClient({ run: runner, cacheTtlMs: 0 }))
+
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  })
+  await worker.request('board.get', { refresh: true })
+
+  const localId = botItemCardId({ host: 'local', botName: 'mac-work', number: 60 })
+  const remoteId = botItemCardId({ host: 'cndev', botName: 'cndev-work', number: 61 })
+  const noChatId = botItemCardId({ host: 'local', botName: 'mac-work', number: 62 })
+
+  const opened = await worker.request('card.open', { id: localId })
+  assert.equal(opened.ok, true)
+  assert.equal(opened.message, '已打开 mac-work 的对话「Home」；请在对话中回复确认')
+
+  // Explicit alreadyActive from the CLI response.
+  localFocus = { ok: true, focused: true, title: 'Home', alreadyActive: true }
+  const located = await worker.request('card.open', { id: localId })
+  assert.equal(located.ok, true)
+  assert.equal(located.message, '已定位到 mac-work 的对话「Home」；请在对话中回复确认')
+
+  // The chat's workspace is active in Orca → the Bot card reports it as located, not newly opened.
+  localFocus = { ok: true, focused: true, title: 'Home' }
+  sessionsRef.list = [{ ...homeSession, workspaceActive: true }]
+  await worker.request('board.get', { refresh: true })
+  const locatedByWorkspace = await worker.request('card.open', { id: localId })
+  assert.equal(locatedByWorkspace.ok, true)
+  assert.equal(locatedByWorkspace.message, '已定位到 mac-work 的对话「Home」；请在对话中回复确认')
+
+  // Remote headless paired environments must not pretend the chat opened on this machine.
+  const remote = await worker.request('card.open', { id: remoteId })
+  assert.equal(remote.ok, false)
+  assert.match(remote.message || '', /headless/)
+  assert.match(remote.message || '', /无法在本机打开该对话/)
+  assert.equal(/已打开/.test(remote.message || ''), false)
+
+  // Local focus failure carries the specific reason.
+  localFocus = { ok: false, focused: false, title: 'Home', error: 'bot 对话已打开但未获得焦点' }
+  const focusFailed = await worker.request('card.open', { id: localId })
+  assert.equal(focusFailed.ok, false)
+  assert.match(focusFailed.message || '', /未能自动打开 Bot「mac-work」的对话「Home」/)
+  assert.match(focusFailed.message || '', /未获得焦点/)
+
+  // Missing chatId and already-handled items return inline-friendly errors.
+  const missingChat = await worker.request('card.open', { id: noChatId })
+  assert.equal(missingChat.ok, false)
+  assert.match(missingChat.message || '', /未找到 Bot「mac-work」的对话编号/)
+  const gone = await worker.request('card.open', { id: 'botitem::local::mac-work::999' })
+  assert.equal(gone.ok, false)
+  assert.match(gone.message || '', /已处理或不存在/)
+  assert.deepEqual(cli.focusedBots.map((call) => call.botName), ['mac-work', 'mac-work', 'mac-work', 'cndev-work', 'mac-work'])
+
+  await worker.deactivate()
+})
+
+test('worker snapshots auto-done completed Bot chats while blocked Bot and plain chats remain in review', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      makeSession('local::bot-done', {
+        workspace: 'mac-work',
+        repo: 'Bots',
+        botName: 'mac-work',
+        isBotChat: true,
+        rawState: 'done',
+        lastAssistantMessage: 'Bot 已完成本轮工作。',
+        updatedAt: 2_000
+      }),
+      makeSession('local::bot-blocked', {
+        workspace: 'mac-work',
+        repo: 'Bots',
+        botName: 'mac-work',
+        isBotChat: true,
+        rawState: 'blocked',
+        lastAssistantMessage: '需要你确认是否继续。',
+        updatedAt: 2_100
+      }),
+      makeSession('local::plain-done', {
+        workspace: '前端改版',
+        repo: 'web-client',
+        rawState: 'done',
+        lastAssistantMessage: '普通对话已完成，等待审查。',
+        updatedAt: 2_200
+      })
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  })
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.cards.find((card) => card.id === 'local::bot-done')?.bucket, 'done')
+  assert.equal(snap.cards.find((card) => card.id === 'local::bot-blocked')?.bucket, 'review')
+  assert.equal(snap.cards.find((card) => card.id === 'local::plain-done')?.bucket, 'review')
+  assert.equal(snap.counts.review, 2)
+  assert.equal(snap.counts.done, 1)
   await worker.deactivate()
 })

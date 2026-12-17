@@ -54,6 +54,8 @@ export interface LiveSession {
   botChatHome?: boolean
   /** True when `orca bot chats --all` reports the chat as closed (it takes no mail until reopened). */
   botChatClosed?: boolean
+  /** True when the session's workspace is the active workspace in the Orca window (from `worktree ps`). */
+  workspaceActive?: boolean
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
   /** Latest prompt text that triggered this session's current/last turn (from worktree ps). */

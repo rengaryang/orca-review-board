@@ -380,6 +380,35 @@ export function reconcileSessions(
       agentDelegatedPromptHash,
       manualReopenAt
     }
+    // Bot conversations are the Bot's own workspace: a completed turn needs no manual sign-off from the owner.
+    // Blocked/waiting is handled by Rule A above, and an explicit manual reopen still wins until a newer reply.
+    // A Bot conversation lives in the Bot's own workspace (`~/.orca/bots/<name>` / `repo === 'Bots'`).
+    // Plain workers can also inherit `botName` from a Bot-created project worktree, so keep those on the normal
+    // human-review path instead of auto-completing them.
+    const isBotSession = Boolean(
+      s.isBotChat || s.botChatHome || (s.botName && (s.workspace === s.botName || s.repo === 'Bots'))
+    )
+    const manualReopenWins = Boolean(
+      manualReopenAt &&
+        manualReopenAt >=
+          Math.max(s.updatedAt, s.lastOutgoingAgentReplyAt ?? 0, s.lastIncomingDelegationAt ?? 0)
+    )
+    const botAutoDone = isBotSession && !manualReopenWins
+    const botDoneRecord = (base: StoredSessionRecord | undefined): StoredSessionRecord => ({
+      id: s.id,
+      bucket: 'done',
+      lastRawState: 'done',
+      lastUpdatedAt: s.updatedAt,
+      lastReplyHash: replyHash,
+      reviewSinceAt: null,
+      completedAt: base?.completedAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now),
+      completedTurnAt: s.updatedAt,
+      completedReplyHash: replyHash,
+      ...clearPendingFields(),
+      ...promptMeta,
+      pendingHumanTurn: false,
+      lastSeenAt: options.now
+    })
     let record: StoredSessionRecord
 
     // Rule A: Blocked / waiting always needs human attention immediately (even on a subordinate/delegated session).
@@ -455,6 +484,11 @@ export function reconcileSessions(
     }
 
     if (!old) {
+      if (botAutoDone) {
+        // Bot conversations complete on their own: never require a manual「确认完成」.
+        nextRecords[s.id] = botDoneRecord(undefined)
+        continue
+      }
       // Seed quietly into `done` when:
       // - Initial bootstrap on first run (`isFirstRun && seedExistingDoneOnFirstRun`)
       // - Brand-new empty chat/terminal with no assistant reply yet
@@ -495,7 +529,20 @@ export function reconcileSessions(
         if (!isFirstRun) newlyInReview.push(s)
       }
     } else if (old.bucket === 'done') {
-      if (hasNewerReply(s, replyHash, old.completedTurnAt, old.completedReplyHash, promptChanged)) {
+      if (botAutoDone) {
+        const newer = hasNewerReply(s, replyHash, old.completedTurnAt, old.completedReplyHash, promptChanged)
+        record = newer
+          ? { ...botDoneRecord(old), completedAt: s.updatedAt > 0 ? s.updatedAt : options.now }
+          : {
+              ...old,
+              bucket: 'done',
+              lastRawState: 'done',
+              lastUpdatedAt: s.updatedAt,
+              lastReplyHash: replyHash,
+              ...promptMeta,
+              lastSeenAt: options.now
+            }
+      } else if (hasNewerReply(s, replyHash, old.completedTurnAt, old.completedReplyHash, promptChanged)) {
         record = {
           ...old,
           bucket: 'review',
@@ -527,21 +574,25 @@ export function reconcileSessions(
         const gotFinalReply = hasReplyTextChanged(s, replyHash, old.waitingChildrenBaseReplyHash)
         const clearedAt = old.childrenClearedAt ?? options.now
         if (gotFinalReply) {
-          record = {
-            ...old,
-            bucket: 'review',
-            lastRawState: 'done',
-            lastUpdatedAt: s.updatedAt,
-            lastReplyHash: replyHash,
-            reviewSinceAt: options.now,
-            completedAt: null,
-            completedTurnAt: null,
-            completedReplyHash: null,
-            ...clearPendingFields(),
-            ...promptMeta,
-            lastSeenAt: options.now
+          if (botAutoDone) {
+            record = botDoneRecord(old)
+          } else {
+            record = {
+              ...old,
+              bucket: 'review',
+              lastRawState: 'done',
+              lastUpdatedAt: s.updatedAt,
+              lastReplyHash: replyHash,
+              reviewSinceAt: options.now,
+              completedAt: null,
+              completedTurnAt: null,
+              completedReplyHash: null,
+              ...clearPendingFields(),
+              ...promptMeta,
+              lastSeenAt: options.now
+            }
+            newlyInReview.push(s)
           }
-          newlyInReview.push(s)
         } else if (options.now - clearedAt < CHILD_HANDOFF_GRACE_MS) {
           record = {
             ...old,
@@ -552,42 +603,50 @@ export function reconcileSessions(
             lastSeenAt: options.now
           }
         } else {
-          // Coordinator never woke after children exited: surface cleanly into review so nothing is lost.
-          record = {
-            ...old,
-            bucket: 'review',
-            lastRawState: 'done',
-            lastUpdatedAt: s.updatedAt,
-            lastReplyHash: replyHash,
-            reviewSinceAt: options.now,
-            completedAt: null,
-            completedTurnAt: null,
-            completedReplyHash: null,
-            ...clearPendingFields(),
-            ...promptMeta,
-            lastSeenAt: options.now
+          if (botAutoDone) {
+            record = botDoneRecord(old)
+          } else {
+            // Coordinator never woke after children exited: surface cleanly into review so nothing is lost.
+            record = {
+              ...old,
+              bucket: 'review',
+              lastRawState: 'done',
+              lastUpdatedAt: s.updatedAt,
+              lastReplyHash: replyHash,
+              reviewSinceAt: options.now,
+              completedAt: null,
+              completedTurnAt: null,
+              completedReplyHash: null,
+              ...clearPendingFields(),
+              ...promptMeta,
+              lastSeenAt: options.now
+            }
+            newlyInReview.push(s)
           }
-          newlyInReview.push(s)
         }
       } else if (old.pendingReplyAt != null) {
         // Quick-reply grace window: require actual new assistant reply text (not mere user-message `updatedAt` bump).
         const gotNewReply = hasReplyTextChanged(s, replyHash, old.pendingBaseReplyHash)
         if (gotNewReply) {
-          record = {
-            ...old,
-            bucket: 'review',
-            lastRawState: 'done',
-            lastUpdatedAt: s.updatedAt,
-            lastReplyHash: replyHash,
-            reviewSinceAt: options.now,
-            completedAt: null,
-            completedTurnAt: null,
-            completedReplyHash: null,
-            ...clearPendingFields(),
-            ...promptMeta,
-            lastSeenAt: options.now
+          if (botAutoDone) {
+            record = botDoneRecord(old)
+          } else {
+            record = {
+              ...old,
+              bucket: 'review',
+              lastRawState: 'done',
+              lastUpdatedAt: s.updatedAt,
+              lastReplyHash: replyHash,
+              reviewSinceAt: options.now,
+              completedAt: null,
+              completedTurnAt: null,
+              completedReplyHash: null,
+              ...clearPendingFields(),
+              ...promptMeta,
+              lastSeenAt: options.now
+            }
+            newlyInReview.push(s)
           }
-          newlyInReview.push(s)
         } else if (options.now - old.pendingReplyAt < QUICK_REPLY_GRACE_MS) {
           record = {
             ...old,
@@ -596,6 +655,8 @@ export function reconcileSessions(
             ...promptMeta,
             lastSeenAt: options.now
           }
+        } else if (botAutoDone) {
+          record = botDoneRecord(old)
         } else {
           record = {
             ...old,
@@ -610,36 +671,45 @@ export function reconcileSessions(
           }
         }
       } else {
-        // Real transition from working -> done (with zero active children): enter persistent review state!
+        if (botAutoDone) {
+          record = botDoneRecord(old)
+        } else {
+          // Real transition from working -> done (with zero active children): enter persistent review state!
+          record = {
+            ...old,
+            bucket: 'review',
+            lastRawState: 'done',
+            lastUpdatedAt: s.updatedAt,
+            lastReplyHash: replyHash,
+            reviewSinceAt: options.now,
+            completedAt: null,
+            completedTurnAt: null,
+            completedReplyHash: null,
+            ...clearPendingFields(),
+            ...promptMeta,
+            lastSeenAt: options.now
+          }
+          newlyInReview.push(s)
+        }
+      }
+    } else {
+      // Already in `review`: remain in `review` until explicit manual completion or user reply.
+      if (botAutoDone) {
+        // Existing Bot review records from older versions migrate to done (hidden) instead of lingering.
+        record = botDoneRecord(old)
+      } else {
+        const replyChanged = replyHash !== old.lastReplyHash && s.lastAssistantMessage.trim() !== ''
         record = {
           ...old,
           bucket: 'review',
           lastRawState: 'done',
           lastUpdatedAt: s.updatedAt,
           lastReplyHash: replyHash,
-          reviewSinceAt: options.now,
-          completedAt: null,
-          completedTurnAt: null,
-          completedReplyHash: null,
+          reviewSinceAt: replyChanged ? options.now : (old.reviewSinceAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now)),
           ...clearPendingFields(),
           ...promptMeta,
           lastSeenAt: options.now
         }
-        newlyInReview.push(s)
-      }
-    } else {
-      // Already in `review`: remain in `review` until explicit manual completion or user reply.
-      const replyChanged = replyHash !== old.lastReplyHash && s.lastAssistantMessage.trim() !== ''
-      record = {
-        ...old,
-        bucket: 'review',
-        lastRawState: 'done',
-        lastUpdatedAt: s.updatedAt,
-        lastReplyHash: replyHash,
-        reviewSinceAt: replyChanged ? options.now : (old.reviewSinceAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now)),
-        ...clearPendingFields(),
-        ...promptMeta,
-        lastSeenAt: options.now
       }
     }
 

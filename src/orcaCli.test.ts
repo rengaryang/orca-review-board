@@ -829,3 +829,48 @@ test('launch delegation probes are capped per poll', async () => {
   assert.equal(probes.length, 2, 'at most two launch probes per host read')
   assert.ok(probes.every((call) => argValue(call, '--limit') === '100'))
 })
+
+test('focusBotChat reports local focus success and honest remote headless failures', async () => {
+  const { run, calls } = mockRunner((args) => {
+    const cmd = commandOf(args)
+    if (cmd === 'bot chats open') {
+      return {
+        bot: 'mac-work',
+        chatId: '7b0176d7-0ef0-4e88-b845-e5cce51657e0',
+        sessionId: '7b0176d7-0ef0-4e88-b845-e5cce51657e0',
+        title: 'Home',
+        focused: !argValue(args, '--environment')
+      }
+    }
+    if (cmd === 'status --json') {
+      return {
+        app: { running: false, desktopWindowStatus: 'blocked' },
+        runtime: { remoteUpdateSupport: { installMode: 'unsupported-headless-serve' } }
+      }
+    }
+    return baseResults(cmd)
+  })
+  const adapter = createOrcaCliAdapter({ run })
+
+  const local = await adapter.focusBotChat('mac-work', '7b0176d7-0ef0-4e88-b845-e5cce51657e0', 'local')
+  assert.equal(local.ok, true)
+  assert.equal(local.focused, true)
+  assert.equal(local.title, 'Home')
+
+  const remote = await adapter.focusBotChat('mac-work', '7b0176d7-0ef0-4e88-b845-e5cce51657e0', 'cndev')
+  assert.equal(remote.ok, false)
+  assert.equal(remote.headless, true)
+  assert.match(remote.error || '', /headless/)
+  const statusCall = calls.find((call) => commandOf(call) === 'status --json')
+  assert.equal(argValue(statusCall || [], '--environment'), 'cndev')
+
+  const localMiss = createOrcaCliAdapter({
+    run: async (args) => {
+      if (commandOf(args) === 'bot chats open') return { ok: true, result: { title: 'Home', focused: false } }
+      return { ok: true, result: {} }
+    }
+  })
+  const failed = await localMiss.focusBotChat('mac-work', '7b0176d7-0ef0-4e88-b845-e5cce51657e0', 'local')
+  assert.equal(failed.ok, false)
+  assert.match(failed.error || '', /未获得焦点/)
+})

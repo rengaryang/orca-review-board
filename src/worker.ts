@@ -8,6 +8,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   LOCAL_HOST,
   hostLabel,
+  scopeSessionId,
   sessionHost,
   sessionRefId,
   type ActionResult,
@@ -72,6 +73,7 @@ import {
   reconcileRunCards,
   reopenRunCard,
   runMessageCardId,
+  runNoRouterCardId,
   runTaskCardId,
   summarizeScanItems
 } from './osaState'
@@ -636,6 +638,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     for (const run of snapshot.runs) {
       for (const task of run.tasks) consider(runTaskCardId(run.host, run.runId, task.id))
       for (const message of run.messages) consider(runMessageCardId(run.host, run.runId, message.id))
+      consider(runNoRouterCardId(run.host, run.runId))
     }
     return { ...snapshot, confirmedIds, dismissedIds }
   }
@@ -737,7 +740,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const stats = latestRunCache.stats
-    const runReviewCards = visibleRunCards.filter((card) => card.bucket === 'review')
+    const runReviewCards = cappedRun.cards.filter((card) => card.bucket === 'review')
     const sessionNeedsDecision = sessionCards.filter((card) => card.bucket === 'review' && card.needsDecision).length
     const runUrgent = runReviewCards.filter(
       (card) =>
@@ -2397,10 +2400,40 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       const focused = await cli.focusBotChat(item.botName, item.chatId, item.host)
-      if (focused.ok) return { ok: true, message: '已打开 Bot 对话' }
+      const chatTitle =
+        focused.title || item.chatTitle || (item.chatKind === 'home' ? 'Home' : '') || item.chatId
+      const remote = item.host !== LOCAL_HOST
+      if (remote && (focused.headless || focused.focused === false)) {
+        return {
+          ok: false,
+          message:
+            '远端环境无本机窗口（headless），无法在本机打开该对话；请在对应 Bot 对话中回复处理'
+        }
+      }
+      if (focused.ok && focused.focused !== false) {
+        if (remote) {
+          return {
+            ok: true,
+            message: `已打开远端 Bot「${item.botName}」的对话「${chatTitle}」；请在对应 Bot 对话中回复确认`
+          }
+        }
+        const session = liveSessions.find((candidate) => candidate.id === scopeSessionId(item.host, item.chatId))
+        const alreadyActive = Boolean(focused.alreadyActive) || Boolean(session?.workspaceActive)
+        return {
+          ok: true,
+          message: `${alreadyActive ? '已定位到' : '已打开'} ${item.botName} 的对话「${chatTitle}」；请在对话中回复确认`
+        }
+      }
+      if (focused.headless) {
+        return {
+          ok: false,
+          message:
+            '远端环境无本机窗口（headless），无法在本机打开该对话；请在对应 Bot 对话中回复处理'
+        }
+      }
       return {
         ok: false,
-        message: `未能自动打开 Bot「${item.botName}」的对话：${focused.error || '请手动打开'}；请在 Orca 中打开该 Bot 对话完成确认`
+        message: `未能自动打开 Bot「${item.botName}」的对话「${chatTitle}」：${focused.error || '请手动打开'}；请在 Orca 中打开该 Bot 对话完成确认`
       }
     }
     if (isRunCardId(id)) {
