@@ -1584,4 +1584,276 @@ describe('review state machine', () => {
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
   })
+
+  test('Bot-to-Bot mail from local or paired servers stays out of human review while direct human turns still surface', () => {
+    const botId = 'b1000001-1111-4111-8111-000000000001'
+    const fromRemoteBot = applyWorktreeHierarchy(
+      [
+        session({
+          id: `cndev::${botId}`,
+          env: 'cndev',
+          sessionId: botId,
+          paneKey: 'p-bot',
+          workspace: 'cndev-work',
+          repo: 'Bots',
+          title: 'cndev-work',
+          rawState: 'done',
+          updatedAt: 9_000,
+          lastAssistantMessage: '已收到远端主控回执。'
+        })
+      ],
+      [
+        {
+          repo: 'Bots',
+          bot: 'cndev-work',
+          displayName: 'cndev-work',
+          agents: [
+            {
+              orcaSessionId: botId,
+              paneKey: 'p-bot',
+              state: 'done',
+              prompt: '──── From: mac-work on DW32465XWR (status) ──── Subject: 稍后汇总'
+            }
+          ]
+        }
+      ],
+      [],
+      9_100
+    )
+    const r1 = reconcileSessions(emptyStore(), fromRemoteBot, { now: 9_100, seedExistingDoneOnFirstRun: false })
+    assert.equal(r1.store.records[`cndev::${botId}`].bucket, 'done')
+
+    const fromLocalBot = applyWorktreeHierarchy(
+      [
+        session({
+          id: `cndev::${botId}`,
+          env: 'cndev',
+          sessionId: botId,
+          paneKey: 'p-bot',
+          workspace: 'cndev-work',
+          repo: 'Bots',
+          title: 'cndev-work',
+          rawState: 'done',
+          updatedAt: 9_200,
+          lastAssistantMessage: '已处理另一个 Bot 的提问。'
+        })
+      ],
+      [
+        {
+          repo: 'Bots',
+          bot: 'cndev-work',
+          displayName: 'cndev-work',
+          agents: [
+            {
+              orcaSessionId: botId,
+              paneKey: 'p-bot',
+              state: 'done',
+              prompt: '──── From: mac-work (question) ──── Subject: 查一下迁移结果'
+            }
+          ]
+        }
+      ],
+      [],
+      9_300
+    )
+    const r2 = reconcileSessions(r1.store, fromLocalBot, { now: 9_300, seedExistingDoneOnFirstRun: false })
+    assert.equal(r2.store.records[`cndev::${botId}`].bucket, 'done')
+
+    // A direct human prompt on the same Bot chat overwrites the mail envelope and returns to review.
+    const humanTurn = applyWorktreeHierarchy(
+      [
+        session({
+          id: `cndev::${botId}`,
+          env: 'cndev',
+          sessionId: botId,
+          paneKey: 'p-bot',
+          workspace: 'cndev-work',
+          repo: 'Bots',
+          title: 'cndev-work',
+          rawState: 'done',
+          updatedAt: 9_500,
+          lastAssistantMessage: 'homelab 当前一切正常。'
+        })
+      ],
+      [
+        {
+          repo: 'Bots',
+          bot: 'cndev-work',
+          displayName: 'cndev-work',
+          agents: [
+            {
+              orcaSessionId: botId,
+              paneKey: 'p-bot',
+              state: 'done',
+              prompt: '帮我看一下 homelab 现在的状态'
+            }
+          ]
+        }
+      ],
+      [],
+      9_600
+    )
+    const r3 = reconcileSessions(r2.store, humanTurn, { now: 9_600, seedExistingDoneOnFirstRun: false })
+    assert.equal(r3.store.records[`cndev::${botId}`].bucket, 'review')
+  })
+
+  test('env-scoped ids keep identical session ids on local and paired hosts independent in state and cards', () => {
+    const local = session({
+      id: 'local::same-id',
+      env: 'local',
+      sessionId: 'same-id',
+      rawState: 'done',
+      lastAssistantMessage: '本机回复',
+      updatedAt: 2_000
+    })
+    const remote = session({
+      id: 'cndev::same-id',
+      env: 'cndev',
+      sessionId: 'same-id',
+      workspace: 'cndev-work',
+      repo: 'Bots',
+      botName: 'cndev-work',
+      isBotChat: true,
+      rawState: 'done',
+      lastAssistantMessage: '远端回复',
+      updatedAt: 3_000
+    })
+    const r1 = reconcileSessions(emptyStore(), [local, remote], { now: 3_100, seedExistingDoneOnFirstRun: false })
+    assert.equal(r1.store.records['local::same-id'].bucket, 'review')
+    assert.equal(r1.store.records['cndev::same-id'].bucket, 'review')
+
+    const afterLocalDone = markCardDone(r1.store, local, 3_200)
+    assert.equal(afterLocalDone.records['local::same-id'].bucket, 'done')
+    assert.equal(afterLocalDone.records['cndev::same-id'].bucket, 'review')
+
+    const built = buildCards(afterLocalDone, [local, remote], [])
+    const localCard = built.cards.find((c) => c.id === 'local::same-id')!
+    const remoteCard = built.cards.find((c) => c.id === 'cndev::same-id')!
+    assert.equal(localCard.bucket, 'done')
+    assert.equal(localCard.env, 'local')
+    assert.equal(localCard.hostName, '本机')
+    assert.equal(localCard.isBotChat, false)
+    assert.equal(remoteCard.bucket, 'review')
+    assert.equal(remoteCard.env, 'cndev')
+    assert.equal(remoteCard.hostName, 'cndev')
+    assert.equal(remoteCard.isBotChat, true)
+  })
+
+  test('Bot mail addressed by session id is attributed to Bot-to-Bot traffic, while Bot-owned worktree workers still surface', () => {
+    const botHome = 'c1000001-1111-4111-8111-000000000001'
+    const botPeer = 'c1000001-1111-4111-8111-000000000002'
+    const worker = 'c1000001-1111-4111-8111-000000000003'
+
+    const fromPeerBot = applyWorktreeHierarchy(
+      [
+        session({
+          id: botHome,
+          paneKey: 'p-home',
+          workspace: 'mac-work',
+          repo: 'Bots',
+          title: 'mac-work',
+          rawState: 'done',
+          updatedAt: 5_000,
+          lastAssistantMessage: '收到远端 Bot 的进展。'
+        }),
+        session({
+          id: botPeer,
+          paneKey: 'p-peer',
+          workspace: 'mac-work',
+          repo: 'Bots',
+          title: '另一个 Bot 对话',
+          rawState: 'done',
+          updatedAt: 4_900,
+          lastAssistantMessage: '已汇报进展。'
+        })
+      ],
+      [
+        {
+          repo: 'Bots',
+          bot: 'mac-work',
+          displayName: 'mac-work',
+          agents: [
+            {
+              orcaSessionId: botHome,
+              paneKey: 'p-home',
+              state: 'done',
+              prompt: `──── From: ORCA_SESSION_ID:${botPeer.toUpperCase()} (orca_session_id:${botPeer}) (status) ──── 进展`
+            },
+            {
+              orcaSessionId: botPeer,
+              paneKey: 'p-peer',
+              state: 'done',
+              prompt: '执行任务'
+            }
+          ]
+        }
+      ],
+      [],
+      5_100
+    )
+    const home = fromPeerBot.find((s) => s.id === botHome)!
+    assert.equal(home.promptMailFromBotName, 'mac-work')
+    const r1 = reconcileSessions(emptyStore(), fromPeerBot, { now: 5_100, seedExistingDoneOnFirstRun: false })
+    assert.equal(r1.store.records[botHome].bucket, 'done')
+
+    // A regular worker in a Bot-created git worktree has botName set too, but its status is NOT Bot-to-Bot mail.
+    const fromWorktreeWorker = applyWorktreeHierarchy(
+      [
+        session({
+          id: botHome,
+          paneKey: 'p-home',
+          workspace: 'mac-work',
+          repo: 'Bots',
+          title: 'mac-work',
+          rawState: 'done',
+          updatedAt: 6_000,
+          lastAssistantMessage: '全部工作已汇总，请确认。'
+        }),
+        session({
+          id: worker,
+          paneKey: 'p-worker',
+          workspace: 'orca-review-board',
+          repo: 'orca-review-board',
+          title: '审查看板开发',
+          rawState: 'done',
+          updatedAt: 5_900,
+          lastAssistantMessage: '已提交。'
+        })
+      ],
+      [
+        {
+          repo: 'Bots',
+          bot: 'mac-work',
+          displayName: 'mac-work',
+          agents: [
+            {
+              orcaSessionId: botHome,
+              paneKey: 'p-home',
+              state: 'done',
+              prompt: `──── From: ORCA_SESSION_ID:${worker.toUpperCase()} (orca_session_id:${worker}) (status) ──── 完工`
+            }
+          ]
+        },
+        {
+          repo: 'orca-review-board',
+          bot: 'mac-work',
+          displayName: 'review-board-ssh-bot',
+          agents: [
+            {
+              orcaSessionId: worker,
+              paneKey: 'p-worker',
+              state: 'done',
+              prompt: '开发审查看板'
+            }
+          ]
+        }
+      ],
+      [],
+      6_100
+    )
+    const home2 = fromWorktreeWorker.find((s) => s.id === botHome)!
+    assert.equal(home2.promptMailFromBotName, undefined)
+    const r2 = reconcileSessions(r1.store, fromWorktreeWorker, { now: 6_100, seedExistingDoneOnFirstRun: false })
+    assert.equal(r2.store.records[botHome].bucket, 'review')
+  })
 })

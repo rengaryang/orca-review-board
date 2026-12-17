@@ -2,7 +2,7 @@
 
 在 Orca 里同时跑 5 到 10 个 Agent 对话和编排子任务时，原生的完成状态只有一个绿勾：点进去看一眼未读就没了，或者刚切去别的工作区就忘了哪几个回复还没验收。
 
-**对话审查看板** 是一个纯本地运行的 Orca 原生插件，在右侧栏和底栏为你增加一个持久化的「待我审查」中间态，把真正需要你本人拍板或验收的对话干净地收拢到一起。
+**对话审查看板** 是一个纯本地运行的 Orca 原生插件，在右侧栏和底栏为你增加一个持久化的「待我审查」中间态，把真正需要你本人拍板或验收的对话干净地收拢到一起。它同时支持本机与已配对的 SSH/远端 Orca 环境，以及 Bot 的主聊天和任务对话。
 
 ## 为什么用起来顺手
 
@@ -13,12 +13,17 @@
 2. **听得懂 Orca 多层编排，谁派的活归谁审**
    - 自动解析 `orca_session_id:`、`bot:`、`run:`、`structworker_`、`dispatch:` 及 `agent launch` 委托关系。
    - 凡是 Bot 或主控派出去、完工后回传给上游的子会话，自动归由上游主控审查，不再把你的「待我审查」刷屏。
+   - 自动识别 Bot 列表与 Bot 聊天（含没有打开标签页的隐藏/已关闭对话），并过滤 Bot 之间的 delegated/agent mail 往返，避免刷屏。
    - 凡是主控下面还有活跃子任务（支持跨多层多跳传播），主控会一直停在「进行中（等 N 个子任务）」，等全部子任务收口并吐出最终总结后，才一次性进入「待我审查」。
    - 如果你在某个常驻会话里亲自提了问，中途被其他 Agent 插队发消息，看板会严格保留你的直接提问，绝不误吞。
 3. **一步直达，也能在侧栏直接看完、直接回**
-   - 点击「去查看」直接跳进对应工作区的目标对话标签页或 Bot 主聊天窗。
+   - 点击「去查看」直接跳进对应工作区的目标对话标签页或 Bot 对话；已配对远端环境通过 `--environment` 自动路由到正确主机。
    - 点击「看全文」在右侧栏直接展开 Markdown 完整回复；点击「回复」原地发出追问，状态立刻切回「进行中」。
    - 底部状态栏实时显示待审查与进行中数量，点击或按 `Cmd+Option+R`（Windows/Linux 为 `Ctrl+Alt+R`）随时呼出或收起。
+4. **本机与已配对的 SSH/远端环境一屏统览**
+   - 通过 Orca CLI（`orca host list` / `orca environment list`）自动发现本机与已配对的远端 Orca 环境，把远端会话合入同一个待审队列。
+   - 卡片标明所属主机/环境，支持按主机筛选；同一会话 ID 在不同主机间保持独立审查记录，互不覆盖。
+   - 某台主机 SSH 隧道未连接或读取失败时只显示告警，其余主机与本机看板继续正常展示。
 
 ## 安装方式（无需 npx，无需手动编译）
 
@@ -28,25 +33,25 @@
 
 打开任意 Orca 对话框，直接发送：
 
-> 帮我安装并启用 Orca 插件 `ahang008/orca-review-board`
+> 帮我安装并启用 Orca 插件 `rengaryang/orca-review-board`
 
 Agent 会调用 Orca 官方插件命令列出本插件申请的 6 项本地权限并请你确认，确认后即可自动安装启用。
 
 ### 方式二：终端一行命令安装
 
 ```bash
-orca plugin install ahang008/orca-review-board
+orca plugin install rengaryang/orca-review-board
 ```
 
 首次安装因为插件包含后台状态同步进程，Orca 会先安全拦截并打印权限清单与一条带 `--approve <指纹>` 的确认命令；核对无误后复制执行那条命令即可启用。后续升级只需运行：
 
 ```bash
-orca plugin update ahang008.review-board
+orca plugin update rengaryang.review-board
 ```
 
 ### 方式三：图形界面安装
 
-在 Orca 中打开 **Settings -> Plugins -> Install from GitHub**，输入 `ahang008/orca-review-board` 按提示授权即可。
+在 Orca 中打开 **Settings -> Plugins -> Install from GitHub**，输入 `rengaryang/orca-review-board` 按提示授权即可。
 
 ## 权限与隐私说明
 
@@ -65,6 +70,8 @@ orca plugin update ahang008.review-board
 - **默认工作区范围**：查看全部工作区，或默认跟随当前工作区。
 - **显示「已完成」模块**：默认关闭，开启后在面板底部显示可折叠的已完成列表。
 - **显示助手最后回复摘要**：在「待我审查」卡片内直接预览回复要点。
+- **包含已配对的远端环境**：默认开启；通过 `--environment` 合并已配对的 SSH/远端 Orca 环境，离线主机只告警不阻塞本机。
+- **包含 Bot 对话**：默认开启；通过 Orca Bot CLI 把 Bot 主聊天与任务对话纳入待审队列，不支持 Bot 命令的环境会自动跳过。
 - **进入待审查时桌面提醒**：默认关闭，开启后有新待审对话时弹出系统通知。
 - **忽略的工作区名称**：用逗号隔开不想跟踪的工作区名称。
 
@@ -72,16 +79,16 @@ orca plugin update ahang008.review-board
 
 ## Quick Install (English)
 
-**Review Board for Orca** adds a persistent **Needs Review** queue in Orca's right sidebar and status bar so finished agent turns never slip through the cracks across multiple workspaces and orchestrated worker trees.
+**Review Board for Orca** adds a persistent **Needs Review** queue in Orca's right sidebar and status bar so finished agent turns never slip through the cracks across multiple workspaces, paired SSH/remote Orca environments, Bot chats, and orchestrated worker trees.
 
 No `npx` or build step required (Orca `>= 1.4.248`). Either ask any agent inside Orca:
 
-> Install and enable Orca plugin `ahang008/orca-review-board`
+> Install and enable Orca plugin `rengaryang/orca-review-board`
 
 Or install directly via the Orca CLI:
 
 ```bash
-orca plugin install ahang008/orca-review-board
+orca plugin install rengaryang/orca-review-board
 ```
 
 Approve the listed local permissions with the `--approve` command printed by Orca, then press `Cmd+Option+R` (or click the status bar badge) to toggle the board.

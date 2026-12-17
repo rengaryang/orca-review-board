@@ -3,9 +3,9 @@
   "id": "review-board",
   "name": "对话审查看板",
   "version": "0.1.0",
-  "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持按工作区筛选、快捷回复与底栏提醒，已完成模块默认隐藏。",
+  "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持本机与已配对 SSH/远端环境、Bot 对话、按主机/工作区筛选、快捷回复与底栏提醒，已完成模块默认隐藏。",
   "license": "MIT",
-  "repository": "https://github.com/ahang008/orca-review-board",
+  "repository": "https://github.com/rengaryang/orca-review-board",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -84,6 +84,20 @@
         "key": "showLastReply",
         "title": "显示助手最后回复摘要",
         "description": "在「待我审查」卡片中直接展示助手最后一条回复的前几行，方便快速审查。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "includeRemoteHosts",
+        "title": "包含已配对的远端环境",
+        "description": "通过 Orca CLI 的 --environment 合并本机与已配对的 SSH/远端 Orca 环境；某台主机离线或读取失败时只显示告警，不影响本机与其他主机。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "includeBots",
+        "title": "包含 Bot 对话",
+        "description": "通过 Orca Bot CLI 把 Bot 的主聊天与任务对话纳入同一待审队列；不支持 Bot 命令的环境会自动跳过。",
         "type": "boolean",
         "default": true
       },

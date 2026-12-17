@@ -17,6 +17,9 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
         needsDecision: false,
         activeChildCount: 0,
         waitingForChildren: false,
+        env: 'local',
+        hostName: '本机',
+        isBotChat: false,
         worktreeId: 'wt-1',
         workspace: '前端改版',
         repo: 'web-client',
@@ -36,6 +39,9 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
         needsDecision: false,
         activeChildCount: 0,
         waitingForChildren: false,
+        env: 'local',
+        hostName: '本机',
+        isBotChat: false,
         worktreeId: 'wt-2',
         workspace: '后端接口服务',
         repo: 'acme-platform',
@@ -55,6 +61,9 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
         needsDecision: false,
         activeChildCount: 0,
         waitingForChildren: false,
+        env: 'local',
+        hostName: '本机',
+        isBotChat: false,
         worktreeId: 'wt-3',
         workspace: '运维脚本',
         repo: 'infra-ops',
@@ -70,12 +79,16 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
       { name: '前端改版', repo: 'web-client', reviewCount: 1, workingCount: 0 },
       { name: '后端接口服务', repo: 'acme-platform', reviewCount: 0, workingCount: 1 }
     ],
+    hosts: [{ key: 'local', name: '本机', kind: 'local', reviewCount: 1, workingCount: 1, error: null }],
+    warnings: [],
     focusedWorkspace: '前端改版',
     settings: {
       workspaceScope: 'all',
       showCompleted,
       showLastReply: true,
       notifyOnReviewReady: false,
+      includeRemoteHosts: true,
+      includeBots: true,
       hiddenWorkspaces: []
     },
     counts: { review: 1, working: 1, done: 1 },
@@ -144,4 +157,70 @@ test('filters cards by workspace selection and shows Completed only when enabled
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
+})
+
+test('labels remote/Bot cards, filters by host, and surfaces host sync warnings', async () => {
+  const snap = sampleSnapshot(false)
+  snap.hosts = [
+    { key: 'local', name: '本机', kind: 'local', reviewCount: 1, workingCount: 1, error: null },
+    { key: 'cndev', name: 'cndev', kind: 'remote', sshTarget: 'cndev', reviewCount: 1, workingCount: 0, error: null },
+    {
+      key: 'homelab',
+      name: 'homelab',
+      kind: 'remote',
+      sshTarget: 'homelab',
+      reviewCount: 0,
+      workingCount: 0,
+      error: 'SSH 隧道未连接（homelab）'
+    }
+  ]
+  snap.warnings = ['远端主机「homelab」同步失败：SSH 隧道未连接（homelab）']
+  snap.cards.push({
+    id: 'cndev::r1',
+    kind: 'chat',
+    agent: 'omp',
+    rawState: 'done',
+    bucket: 'review',
+    needsDecision: false,
+    activeChildCount: 0,
+    waitingForChildren: false,
+    env: 'cndev',
+    hostName: 'cndev',
+    isBotChat: true,
+    worktreeId: '',
+    workspace: 'cndev-work',
+    repo: 'Bots',
+    paneKey: '',
+    title: '远端 Bot 对话',
+    replyPreview: '远端已完成，等待确认。',
+    updatedAt: 1796400200000,
+    reviewSinceAt: 1796400200000,
+    completedAt: null
+  })
+  snap.counts = { review: 2, working: 1, done: 1 }
+
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap
+    }
+  })
+  panel = await mount(panelModule, { host })
+
+  assert.ok(panel.find({ text: /部分主机同步异常/ }))
+  assert.ok(panel.find({ text: /远端主机「homelab」同步失败/ }))
+  assert.ok(panel.find({ text: /cndev \/ cndev-work/ }))
+  assert.ok(panel.find({ text: 'Bot' }))
+
+  await panel.select({ label: '筛选主机' }, 'cndev')
+  assert.ok(panel.find({ text: /远端 Bot 对话/ }))
+  assert.equal(panel.find({ text: /首页导航改版/ }), null)
+  assert.equal(panel.find({ text: /自动化部署流水线重构/ }), null)
+
+  await panel.select({ label: '筛选主机' }, 'local')
+  assert.ok(panel.find({ text: /首页导航改版/ }))
+  assert.equal(panel.find({ text: /远端 Bot 对话/ }), null)
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
 })

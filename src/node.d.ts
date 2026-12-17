@@ -6,11 +6,17 @@ declare module 'node:child_process' {
     maxBuffer?: number
     env?: Record<string, string | undefined>
   }
+  /** Error Node hands `execFile`'s callback; `killed` is set when `timeout` or `maxBuffer` ended the process. */
+  export interface ExecFileError extends Error {
+    killed?: boolean
+    signal?: string
+    code?: number | string | null
+  }
   export function execFile(
     file: string,
     args: readonly string[],
     options: ExecFileOptions,
-    callback: (error: Error | null, stdout: string, stderr: string) => void
+    callback: (error: ExecFileError | null, stdout: string, stderr: string) => void
   ): unknown
 }
 

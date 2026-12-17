@@ -4,14 +4,20 @@
 // - Updates the Orca status bar badge and optionally sends desktop notifications
 // - Answers panel RPC requests for complete, reopen, open workspace, reply detail, and quick reply
 import type { OrcaWorkerApi } from 'orca/worker'
-import type {
-  ActionResult,
-  BoardSettingsView,
-  BoardSnapshot,
-  LiveSession,
-  WorkspaceScopeSetting
+import {
+  LOCAL_HOST,
+  hostLabel,
+  sessionHost,
+  sessionRefId,
+  type ActionResult,
+  type BoardHost,
+  type BoardSettingsView,
+  type BoardSnapshot,
+  type HostOption,
+  type LiveSession,
+  type WorkspaceScopeSetting
 } from './protocol'
-import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
+import { createOrcaCliAdapter, LOCAL_HOST_INFO, type HostDiscovery, type OrcaCliAdapter } from './orcaCli'
 import {
   buildCards,
   isWorkspaceHidden,
@@ -31,6 +37,28 @@ const DEBOUNCE_MS = 400
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
 
+function errorMessage(err: unknown, fallback: string): string {
+  const message = err instanceof Error && err.message ? err.message : String(err || '').trim()
+  return message || fallback
+}
+
+function toHostOption(host: BoardHost, error: string | null): HostOption {
+  return {
+    key: host.key,
+    name: host.name,
+    kind: host.kind,
+    ...(host.sshTarget ? { sshTarget: host.sshTarget } : {}),
+    reviewCount: 0,
+    workingCount: 0,
+    error
+  }
+}
+
+function hostPrefix(session: LiveSession): string {
+  const host = sessionHost(session)
+  return host === LOCAL_HOST ? '' : `[${hostLabel(host)}] `
+}
+
 /** Test/check hook: inject a mock Orca CLI adapter so tests and `plugin check` never spawn real CLI processes. */
 export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
   injectedAdapter = adapter
@@ -45,6 +73,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   const isTestAdapter = injectedAdapter !== null
 
   let liveSessions: LiveSession[] = []
+  let hostOptions: HostOption[] = [toHostOption(LOCAL_HOST_INFO, null)]
+  let syncWarnings: string[] = []
   let focusedWorkspace: string | null = null
   let lastError: string | null = null
   let refreshedAt = 0
@@ -72,6 +102,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
+        includeRemoteHosts: all.includeRemoteHosts !== false,
+        includeBots: all.includeBots !== false,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
       }
     } catch {
@@ -81,6 +113,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: true,
         notifyOnReviewReady: false,
         seedExistingDoneOnFirstRun: true,
+        includeRemoteHosts: true,
+        includeBots: true,
         hiddenWorkspaces: []
       }
     }
@@ -138,15 +172,34 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function buildSnapshot(store: PersistedReviewStore): Promise<BoardSnapshot> {
     const fullSettings = await readSettings()
     const { cards, workspaces, counts } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
+    const countsByHost = new Map<string, { review: number; working: number }>()
+    for (const card of cards) {
+      const hostCounts = countsByHost.get(card.env) ?? { review: 0, working: 0 }
+      if (card.bucket === 'review') hostCounts.review += 1
+      if (card.bucket === 'working') hostCounts.working += 1
+      countsByHost.set(card.env, hostCounts)
+    }
+    const hosts = hostOptions.map((host) => {
+      const hostCounts = countsByHost.get(host.key)
+      return {
+        ...host,
+        reviewCount: hostCounts?.review ?? 0,
+        workingCount: hostCounts?.working ?? 0
+      }
+    })
     return {
       cards,
       workspaces,
+      hosts,
+      warnings: syncWarnings,
       focusedWorkspace,
       settings: {
         workspaceScope: fullSettings.workspaceScope,
         showCompleted: fullSettings.showCompleted,
         showLastReply: fullSettings.showLastReply,
         notifyOnReviewReady: fullSettings.notifyOnReviewReady,
+        includeRemoteHosts: fullSettings.includeRemoteHosts,
+        includeBots: fullSettings.includeBots,
         hiddenWorkspaces: fullSettings.hiddenWorkspaces
       },
       counts,
@@ -165,18 +218,65 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function refreshInternal(push = true): Promise<BoardSnapshot> {
     const fullSettings = await readSettings()
     focusedWorkspace = await readFocusedWorkspace()
-    let fetchFailed = false
-    try {
-      liveSessions = await cli.listSessions()
+    const readOptions = { includeBots: fullSettings.includeBots }
+    let discovery: HostDiscovery = { hosts: [LOCAL_HOST_INFO], warnings: [] }
+    if (fullSettings.includeRemoteHosts) {
+      try {
+        discovery = await cli.discoverHosts()
+      } catch (err) {
+        discovery = {
+          hosts: [LOCAL_HOST_INFO],
+          warnings: [`发现远端主机失败：${errorMessage(err, '未知错误')}，仅展示本机`]
+        }
+      }
+    }
+    const allHosts = discovery.hosts.some((h) => h.kind === 'local')
+      ? discovery.hosts
+      : [LOCAL_HOST_INFO, ...discovery.hosts]
+    const selectedHosts = fullSettings.includeRemoteHosts ? allHosts : allHosts.filter((h) => h.kind === 'local')
+    const remoteHosts = selectedHosts.filter((h) => h.kind === 'remote')
+
+    const localOutcomePromise = cli.listLocalSessions(readOptions).then(
+      (sessions) => ({ ok: true as const, sessions }),
+      (err: unknown) => ({ ok: false as const, error: errorMessage(err, '读取 Orca 会话列表失败') })
+    )
+    const remoteOutcomesPromise = Promise.all(
+      remoteHosts.map(async (host) => {
+        try {
+          return await cli.listRemoteSessions(host, readOptions)
+        } catch (err) {
+          return { host, ok: false, sessions: [], error: errorMessage(err, '读取远端会话失败') }
+        }
+      })
+    )
+    const [localOutcome, remoteOutcomes] = await Promise.all([localOutcomePromise, remoteOutcomesPromise])
+    const remoteByKey = new Map(remoteOutcomes.map((outcome) => [outcome.host.key, outcome]))
+    const nextHostOptions = selectedHosts.map((host) => {
+      if (host.kind === 'local') return toHostOption(host, localOutcome.ok ? null : localOutcome.error)
+      return toHostOption(host, remoteByKey.get(host.key)?.error ?? null)
+    })
+    const nextWarnings = [
+      ...discovery.warnings,
+      ...remoteOutcomes
+        .filter((outcome) => !outcome.ok)
+        .map((outcome) => `远端主机「${outcome.host.name}」同步失败：${outcome.error || '未知错误'}`)
+    ]
+
+    if (!localOutcome.ok) {
+      lastError = localOutcome.error || '读取 Orca 会话列表失败'
+      orca.log(`listLocalSessions failed: ${lastError}`)
+    } else {
+      liveSessions = [
+        ...localOutcome.sessions,
+        ...remoteOutcomes.flatMap((outcome) => (outcome.ok ? outcome.sessions : []))
+      ]
+      hostOptions = nextHostOptions
+      syncWarnings = nextWarnings
       lastError = null
-    } catch (err) {
-      fetchFailed = true
-      lastError = (err as Error).message || '读取 Orca 会话列表失败'
-      orca.log(`listSessions failed: ${lastError}`)
     }
 
     const prevStore = await loadStore()
-    if (fetchFailed) {
+    if (!localOutcome.ok) {
       // Do not reconcile, mutate storage, or bump refreshedAt when CLI listing fails.
       const snapshot = await buildSnapshot(prevStore)
       if (push) orca.panels.post('board.changed', snapshot)
@@ -197,7 +297,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const one = visibleNew[0]
         void orca.host
           .call('notifications.show', {
-            title: `待你审查：${one.title}`,
+            title: `待你审查：${hostPrefix(one)}${one.title}`,
             body: `工作区「${one.workspace}」已回复，等待你确认。`
           })
           .catch(() => undefined)
@@ -207,7 +307,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             title: `有 ${visibleNew.length} 条新回复待你审查`,
             body: visibleNew
               .slice(0, 3)
-              .map((s) => s.title)
+              .map((s) => `${hostPrefix(s)}${s.title}`)
               .join('、')
           })
           .catch(() => undefined)
@@ -291,12 +391,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
     // Never auto-complete on open: card stays in Review until user replies or confirms done.
+    if (sessionHost(session) !== LOCAL_HOST) {
+      // Paired servers are opened through their own `--environment` CLI; the local Orca window cannot click their tabs.
+      return cli.focusSession(session)
+    }
     if (session.botName) {
-      const botFocused = await cli.focusBotChat(session.botName, session.id)
+      const botFocused = await cli.focusBotChat(session.botName, sessionRefId(session), LOCAL_HOST)
       if (botFocused.ok) {
         return { ok: true }
       }
-      orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
+      orca.log(`focusBotChat fallback (${session.botName}/${sessionRefId(session)}): ${botFocused.error || 'failed'}`)
     }
     if (session.kind === 'terminal') {
       const focused = await cli.focusSession(session)
@@ -365,9 +469,19 @@ export default function activate(orca: OrcaWorkerApi): void {
               stateStartedAt: now,
               prompt: text.trim(),
               promptMailType: undefined,
+              promptMailFromSessionId: undefined,
+              promptMailFromBotName: undefined,
+              promptMailFromRemoteHost: undefined,
+              promptMailFromRunId: undefined,
+              lastOutgoingAgentReplyAt: undefined,
+              lastOutgoingAgentReplyToIsBot: undefined,
+              lastIncomingDelegationAt: undefined,
+              isSupervisedWorker: undefined,
+              isDispatchedWorkerPrompt: undefined,
               isAgentLaunchedDelegation: undefined,
               delegatedLaunchTargetSessionId: undefined,
-              delegatedReviewerName: undefined
+              delegatedReviewerName: undefined,
+              botChatClosed: undefined
             }
           : s
       )
@@ -378,7 +492,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   orca.panels.handle('card.detail', async ({ id }) => {
-    return cli.readLatestReply(id)
+    const session = liveSessions.find((s) => s.id === id)
+    if (!session) return { ok: false, text: '', error: '该对话已关闭或不存在' }
+    return cli.readLatestReply(session)
   })
 
   orca.commands.register('refresh', async () => {
@@ -400,7 +516,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   const subSettings = orca.settings.onDidChange(() => {
-    void serial(async () => publish(await loadStore()))
+    scheduleRefresh()
   })
 
   if (!isTestAdapter) {

@@ -2,7 +2,7 @@
 // working (进行中, including coordinators still waiting on live child workers/subagents)
 // -> review (待我审查, persistent intermediate state only after ALL background work finishes)
 // -> done (已完成, explicit manual sign-off).
-import type { LiveSession, RawAgentState, ReviewBucket, ReviewCard, WorkspaceOption } from './protocol'
+import { hostLabel, sessionHost, type LiveSession, type RawAgentState, type ReviewBucket, type ReviewCard, type WorkspaceOption } from './protocol'
 
 export interface StoredSessionRecord {
   id: string
@@ -309,8 +309,10 @@ export function isAgentReviewedTurn(
     return true
   }
 
-  // 2. Bots (e.g. a home coordinator Bot) are top-level human review surfaces unless they explicitly replied to ANOTHER Bot.
+  // 2. Bots (e.g. a home coordinator Bot) are top-level human review surfaces unless the turn is Bot-to-Bot traffic:
+  //    a turn another Bot's mail (same host or paired server) woke, or a reply it mailed to another Bot.
   if (s.botName) {
+    if (s.promptMailFromBotName) return true
     return Boolean(s.lastOutgoingAgentReplyToIsBot && sentReplyThisTurn)
   }
 
@@ -808,6 +810,9 @@ export function buildCards(
       activeChildCount,
       waitingForChildren,
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
+      env: sessionHost(s),
+      hostName: hostLabel(sessionHost(s)),
+      isBotChat: Boolean(s.isBotChat || (s.botName && s.workspace === s.botName)),
       worktreeId: s.worktreeId,
       workspace: s.workspace,
       repo: s.repo,

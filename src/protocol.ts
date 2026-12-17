@@ -3,8 +3,33 @@ export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type ReviewBucket = 'review' | 'working' | 'done'
 export type WorkspaceScopeSetting = 'all' | 'focused'
 
+/** Host key of this machine's own Orca runtime; every other key is a paired `--environment` name. */
+export const LOCAL_HOST = 'local'
+const SCOPE_SEPARATOR = '::'
+
+/**
+ * Board-unique session key: `<host>::<sessionId>`. Session ids are only unique per Orca runtime, so a
+ * local chat and a chat on a paired server that happen to share an id never share a review record.
+ */
+export function scopeSessionId(host: string, sessionId: string): string {
+  return `${host}${SCOPE_SEPARATOR}${sessionId.replace(/^(?:chat:|orca_session_id:)/i, '').trim().toLowerCase()}`
+}
+
+export function hostLabel(host: string | undefined): string {
+  const key = host || LOCAL_HOST
+  return key === LOCAL_HOST ? '本机' : key
+}
+
+export function isRemoteHost(host: string | undefined): boolean {
+  return Boolean(host) && host !== LOCAL_HOST
+}
+
 export interface LiveSession {
   id: string
+  /** Bare Orca session id on its own host (what `--id orca_session_id:` and `--chat` take); defaults to `id`. */
+  sessionId?: string
+  /** Host key this session lives on: `local` or a paired `--environment` name; defaults to `local`. */
+  env?: string
   kind: 'chat' | 'terminal'
   agent: string
   rawState: RawAgentState
@@ -21,6 +46,12 @@ export interface LiveSession {
   hasLiveParent?: boolean
   /** Bot name when this session belongs to an Orca Bot (from worktree ps `bot` / `repo === 'Bots'`). */
   botName?: string
+  /** True for Bot chats listed by `orca bot chats`, including chats that currently have no open tab. */
+  isBotChat?: boolean
+  /** True for the Bot's Home chat. */
+  botChatHome?: boolean
+  /** True when `orca bot chats --all` reports the chat as closed (it takes no mail until reopened). */
+  botChatClosed?: boolean
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
   /** Latest prompt text that triggered this session's current/last turn (from worktree ps). */
@@ -31,6 +62,10 @@ export interface LiveSession {
   promptMailType?: string
   /** Sender session id parsed from inter-agent mail envelope, if any. */
   promptMailFromSessionId?: string
+  /** Sender Bot name parsed from a `bot:<name>`, `<name>` or cross-server `<name> on <machine>` envelope, if any. */
+  promptMailFromBotName?: string
+  /** Machine named in a cross-server `From: <bot> on <machine>` envelope; the sender is not on this host. */
+  promptMailFromRemoteHost?: string
   /** Supervising Run id parsed from `From: RUN:RUN_... (run:run_...)` mail envelope (only sent to workers). */
   promptMailFromRunId?: string
   /** True when `prompt` starts with Orca's official supervised worker preamble (`Your task ID is: task_...`). */
@@ -51,6 +86,32 @@ export interface LiveSession {
   delegatedReviewerName?: string
 }
 
+/** Bare session id of a `LiveSession`, for CLI calls that must name the chat on its own host. */
+export function sessionRefId(session: Pick<LiveSession, 'id' | 'sessionId'>): string {
+  return (session.sessionId || session.id).trim()
+}
+
+export function sessionHost(session: Pick<LiveSession, 'id' | 'env'>): string {
+  return session.env || LOCAL_HOST
+}
+
+/** One Orca runtime the board reads: this machine, or a paired server reached with `--environment <key>`. */
+export interface BoardHost {
+  /** `local` or the paired environment name passed to `--environment`. */
+  key: string
+  /** Display name: `本机` for this machine, otherwise the environment name. */
+  name: string
+  kind: 'local' | 'remote'
+  /** `local`, or the paired environment id (`host list` reports it as `runtime:<id>`). */
+  id: string
+  /** Name of the SSH target that carries this host's Orca tunnel, when it has one. */
+  sshTarget?: string
+  /** Whether that SSH target is currently connected; `null` when the host has no SSH dependency. */
+  sshConnected: boolean | null
+  machineName?: string
+  platform?: string
+}
+
 export interface ReviewCard {
   id: string
   kind: 'chat' | 'terminal'
@@ -61,6 +122,12 @@ export interface ReviewCard {
   activeChildCount: number
   waitingForChildren: boolean
   delegatedReviewerName?: string
+  /** Host key the session lives on (`local` or a paired environment name). */
+  env: string
+  /** Host display name: `本机` or the paired environment name. */
+  hostName: string
+  /** True for Bot chats (Bot Home chat, task chat, or any chat `orca bot chats` lists). */
+  isBotChat: boolean
   worktreeId: string
   workspace: string
   repo: string
@@ -79,17 +146,34 @@ export interface WorkspaceOption {
   workingCount: number
 }
 
+export interface HostOption {
+  key: string
+  name: string
+  kind: 'local' | 'remote'
+  /** Name of the SSH target behind this host, if any. */
+  sshTarget?: string
+  reviewCount: number
+  workingCount: number
+  /** Why the last read of this host failed; `null` when it succeeded or has not run yet. */
+  error: string | null
+}
+
 export interface BoardSettingsView {
   workspaceScope: WorkspaceScopeSetting
   showCompleted: boolean
   showLastReply: boolean
   notifyOnReviewReady: boolean
+  includeRemoteHosts: boolean
+  includeBots: boolean
   hiddenWorkspaces: string[]
 }
 
 export interface BoardSnapshot {
   cards: ReviewCard[]
   workspaces: WorkspaceOption[]
+  hosts: HostOption[]
+  /** Non-fatal sync notes: discovery failures and paired hosts that could not be read while the board kept working. */
+  warnings: string[]
   focusedWorkspace: string | null
   settings: BoardSettingsView
   counts: {

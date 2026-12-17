@@ -11,12 +11,16 @@ function makeSnapshot(overrides: Partial<BoardSnapshot> = {}): BoardSnapshot {
       { name: '后端接口服务', repo: 'acme-platform', reviewCount: 2, workingCount: 1 },
       { name: '前端改版', repo: 'web-client', reviewCount: 1, workingCount: 0 }
     ],
+    hosts: [{ key: 'local', name: '本机', kind: 'local', reviewCount: 0, workingCount: 0, error: null }],
+    warnings: [],
     focusedWorkspace: '后端接口服务',
     settings: {
       workspaceScope: 'all',
       showCompleted: false,
       showLastReply: true,
       notifyOnReviewReady: false,
+      includeRemoteHosts: true,
+      includeBots: true,
       hiddenWorkspaces: []
     },
     counts: { review: 0, working: 0, done: 0 },
@@ -46,6 +50,9 @@ export default defineCheck({
               needsDecision: true,
               activeChildCount: 0,
               waitingForChildren: false,
+              env: 'local',
+              hostName: '本机',
+              isBotChat: false,
               worktreeId: 'wt-1',
               workspace: '前端改版',
               repo: 'web-client',
@@ -65,6 +72,9 @@ export default defineCheck({
               needsDecision: false,
               activeChildCount: 0,
               waitingForChildren: false,
+              env: 'local',
+              hostName: '本机',
+              isBotChat: false,
               worktreeId: 'wt-2',
               workspace: '后端接口服务',
               repo: 'acme-platform',
@@ -84,6 +94,9 @@ export default defineCheck({
               needsDecision: false,
               activeChildCount: 2,
               waitingForChildren: true,
+              env: 'local',
+              hostName: '本机',
+              isBotChat: false,
               worktreeId: 'wt-2',
               workspace: '后端接口服务',
               repo: 'acme-platform',
@@ -103,6 +116,9 @@ export default defineCheck({
               needsDecision: false,
               activeChildCount: 0,
               waitingForChildren: false,
+              env: 'local',
+              hostName: '本机',
+              isBotChat: false,
               worktreeId: 'wt-3',
               workspace: '运维脚本',
               repo: 'infra-ops',
@@ -127,6 +143,8 @@ export default defineCheck({
             showCompleted: true,
             showLastReply: true,
             notifyOnReviewReady: false,
+            includeRemoteHosts: true,
+            includeBots: true,
             hiddenWorkspaces: []
           },
           cards: [
@@ -139,6 +157,9 @@ export default defineCheck({
               needsDecision: false,
               activeChildCount: 0,
               waitingForChildren: false,
+              env: 'local',
+              hostName: '本机',
+              isBotChat: false,
               worktreeId: 'wt-3',
               workspace: '运维脚本',
               repo: 'infra-ops',
@@ -151,6 +172,82 @@ export default defineCheck({
             }
           ],
           counts: { review: 0, working: 0, done: 1 }
+        })
+    }
+  },
+  remote_hosts_and_bots: {
+    requests: {
+      'board.get': () =>
+        makeSnapshot({
+          hosts: [
+            { key: 'local', name: '本机', kind: 'local', reviewCount: 0, workingCount: 1, error: null },
+            {
+              key: 'cndev',
+              name: 'cndev',
+              kind: 'remote',
+              sshTarget: 'cndev',
+              reviewCount: 1,
+              workingCount: 0,
+              error: null
+            },
+            {
+              key: 'homelab',
+              name: 'homelab',
+              kind: 'remote',
+              sshTarget: 'homelab',
+              reviewCount: 0,
+              workingCount: 0,
+              error: 'SSH 隧道未连接（homelab）'
+            }
+          ],
+          warnings: ['远端主机「homelab」同步失败：SSH 隧道未连接（homelab）'],
+          cards: [
+            {
+              id: 'cndev::17c56a50-541f-4701-b7d9-378ccf696020',
+              kind: 'chat',
+              agent: 'omp',
+              rawState: 'done',
+              bucket: 'review',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              env: 'cndev',
+              hostName: 'cndev',
+              isBotChat: true,
+              worktreeId: '',
+              workspace: 'cndev-work',
+              repo: 'Bots',
+              paneKey: '',
+              title: '迁移回执整理',
+              replyPreview: '迁移结果已汇总，等待你确认。',
+              updatedAt: now - 2 * 60 * 1000,
+              reviewSinceAt: now - 2 * 60 * 1000,
+              completedAt: null
+            },
+            {
+              id: 'local::s-local',
+              kind: 'chat',
+              agent: 'codex',
+              rawState: 'working',
+              bucket: 'working',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              env: 'local',
+              hostName: '本机',
+              isBotChat: false,
+              worktreeId: 'wt-local',
+              workspace: '前端改版',
+              repo: 'web-client',
+              paneKey: 'p-local',
+              title: '本机进行中的改版',
+              replyPreview: '',
+              updatedAt: now - 30 * 1000,
+              reviewSinceAt: null,
+              completedAt: null
+            }
+          ],
+          counts: { review: 1, working: 1, done: 0 }
         })
     }
   }
