@@ -1,5 +1,12 @@
 import { assert, describe, test } from 'orca/testing'
-import { OsaCli, assertCommandAllowed, type ExecResult, type OsaRunJson, type OsaRunText } from './osaCli'
+import {
+  OsaCli,
+  assertCommandAllowed,
+  statusDesktopWindowAvailability,
+  type ExecResult,
+  type OsaRunJson,
+  type OsaRunText
+} from './osaCli'
 import { collectHostRuns, collectRunsAcrossHosts, createRunCollectionCache } from './osaCollect'
 import { buildRunDetail, formatWorkerRead, resolveRunSelection } from './osaDetail'
 import { LOCAL_HOST_INFO } from './orcaCli'
@@ -75,6 +82,24 @@ describe('Orca CLI read whitelist and environment routing', () => {
     assert.throws(() => assertCommandAllowed(['orchestration', 'nonsense']), /未允许/)
     assert.throws(() => assertCommandAllowed(['worktree', 'remove']), /未允许/)
     assertCommandAllowed(['worktree', 'activate', '--worktree', 'wt-1', '--json'], { allowNavigate: true })
+  })
+
+  test('statusDesktopWindowAvailability distinguishes headless servers from desktop windows', () => {
+    assert.equal(
+      statusDesktopWindowAvailability({
+        app: { running: false, pid: null, desktopWindowStatus: 'blocked' },
+        runtime: { reachable: true, remoteUpdateSupport: { installMode: 'unsupported-headless-serve' } }
+      }),
+      false
+    )
+    assert.equal(
+      statusDesktopWindowAvailability({
+        app: { running: true, pid: 42, desktopWindowStatus: 'available' },
+        runtime: { reachable: true }
+      }),
+      true
+    )
+    assert.equal(statusDesktopWindowAvailability({ runtime: { reachable: true } }), null)
   })
 
   test('every CLI method routes remote hosts with --environment and local hosts without it', async () => {

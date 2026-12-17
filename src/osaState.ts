@@ -389,7 +389,7 @@ export function buildRunDescriptors(
           (!activeTask && isStale(normalizedTask.updatedAt || run.updatedAt)))
       const actionable = baseActionable && !historical
       if (!terminal && !historical) runHasUnfinished = true
-      if (ACTIVE_TASK_STATUSES.has(task.status)) stats.activeTasks += 1
+      if (!historical && ACTIVE_TASK_STATUSES.has(task.status)) stats.activeTasks += 1
       if (!historical) {
         if (task.status === 'blocked') stats.blockedTasks += 1
         if (task.status === 'failed' && ticketStatus !== 'cancelled') stats.failedTasks += 1

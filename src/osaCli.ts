@@ -182,6 +182,39 @@ function asRecord(value: unknown): Record<string, any> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, any>) : null
 }
 
+/**
+ * Reads Orca `status --json` to decide whether a remote target has a desktop window
+ * that can actually show a terminal/worktree. Headless paired servers keep runtime
+ * healthy while reporting `app.running: false` / `desktopWindowStatus: "blocked"`.
+ * Returns null when the status payload is too old or incomplete to tell.
+ */
+export function statusDesktopWindowAvailability(status: unknown): boolean | null {
+  const record = asRecord(status)
+  if (!record) return null
+  const app = asRecord(record.app)
+  const runtime = asRecord(record.runtime)
+  const remoteUpdate = asRecord(runtime?.remoteUpdateSupport)
+  const desktopWindowStatus =
+    typeof app?.desktopWindowStatus === 'string'
+      ? app.desktopWindowStatus.trim().toLowerCase()
+      : ''
+  const installMode =
+    typeof remoteUpdate?.installMode === 'string'
+      ? remoteUpdate.installMode.trim().toLowerCase()
+      : ''
+  if (app?.running === true || desktopWindowStatus === 'available') return true
+  if (
+    app?.running === false ||
+    installMode === 'unsupported-headless-serve' ||
+    desktopWindowStatus === 'blocked' ||
+    desktopWindowStatus === 'unavailable' ||
+    desktopWindowStatus === 'none'
+  ) {
+    return false
+  }
+  return null
+}
+
 export interface RunListRecord {
   runs: Record<string, any>[]
   nextCursor: string

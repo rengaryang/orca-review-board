@@ -41,7 +41,7 @@ import {
   reopenCardToReview,
   type PersistedReviewStore
 } from './state'
-import { OsaCli, hostEnvironment } from './osaCli'
+import { OsaCli, hostEnvironment, statusDesktopWindowAvailability } from './osaCli'
 import {
   collectRunsAcrossHosts,
   createRunCollectionCache,
@@ -308,6 +308,21 @@ function errorMessage(err: unknown, fallback: string): string {
   return message || fallback
 }
 
+function terminalSwitchUnconfirmed(result: Record<string, unknown> | null | undefined): boolean {
+  const focus = result && typeof result === 'object' ? (result as { focus?: unknown }).focus : null
+  return Boolean(
+    focus &&
+      typeof focus === 'object' &&
+      (focus as { navigated?: unknown }).navigated === false
+  )
+}
+
+function worktreeActivateUnavailable(result: Record<string, unknown> | null | undefined): boolean {
+  const hostWindow =
+    result && typeof result === 'object' ? (result as { hostWindow?: unknown }).hostWindow : undefined
+  return hostWindow === 'none' || hostWindow === 'unavailable'
+}
+
 function isTimeoutOrBudgetError(message: string | null | undefined): boolean {
   return /超时|预算|timeout|timed out|aborted|取消/i.test(message || '')
 }
@@ -366,6 +381,16 @@ function capRunCards(cards: ReviewCard[]): { cards: ReviewCard[]; omitted: numbe
       (right.reviewSinceAt ?? right.updatedAt) - (left.reviewSinceAt ?? left.updatedAt)
   )
   return { cards: sorted.slice(0, MAX_RUN_CARDS), omitted: sorted.length - MAX_RUN_CARDS }
+}
+
+function runCardPresentInSnapshot(card: ReviewCard, snapshot: RunBoardSnapshot): boolean {
+  const run = snapshot.runs.find(
+    (candidate) => candidate.host === card.env && candidate.runId === card.runId
+  )
+  if (!run) return false
+  if (card.taskId) return run.tasks.some((task) => task.id === card.taskId)
+  if (card.messageId) return run.messages.some((message) => message.id === card.messageId)
+  return true
 }
 
 function trimBotCardForSnapshot(card: ReviewCard): ReviewCard {
@@ -650,7 +675,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { cards: sessionCards } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
     // Only current/active Run cards enter the main board and its counts; old history stays in Run / 工单.
     const visibleRunCards = lastRunCards.filter(
-      (card) => !card.historical && !isWorkspaceHidden(card.workspace, fullSettings.hiddenWorkspaces)
+      (card) =>
+        !card.historical &&
+        !isWorkspaceHidden(card.workspace, fullSettings.hiddenWorkspaces) &&
+        runCardPresentInSnapshot(card, latestRunCache)
     )
     const cappedRun = capRunCards(visibleRunCards)
     const botCardsAll = botItems
@@ -708,7 +736,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
 
-    const stats = latestRunSnapshot.stats
+    const stats = latestRunCache.stats
     const runReviewCards = visibleRunCards.filter((card) => card.bucket === 'review')
     const sessionNeedsDecision = sessionCards.filter((card) => card.bucket === 'review' && card.needsDecision).length
     const runUrgent = runReviewCards.filter(
@@ -1006,7 +1034,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const priority = [
       ...new Set(
         reconciled.cards
-          .filter((card) => card.bucket === 'review' && card.runId)
+          .filter(
+            (card) =>
+              (card.bucket === 'review' || card.bucket === 'working') && card.runId
+          )
           .map((card) => card.runId!)
       )
     ]
@@ -1605,7 +1636,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       const ok = data.successCount > 0
       warnings.push(...data.warnings)
       if (!ok) warnings.push('所有主机的 Run / 工单读取均失败')
-      const scanSnapshot = ok ? data.snapshot : latestRunSnapshot
+      const scanPriority = [
+        ...new Set(
+          data.descriptors
+            .filter((descriptor) => descriptor.desiredBucket === 'review' && descriptor.runId)
+            .map((descriptor) => descriptor.runId)
+        )
+      ]
+      const scanSnapshot = ok
+        ? cachePreview(data.snapshot, scanPriority)
+        : latestRunCache
       const items = scanSnapshot.runs.length
         ? buildScanItems(scanSnapshot, now, runStore.records, timing.runHistoryMaxAgeMs)
         : []
@@ -1900,7 +1940,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const endedMessage =
         '执行窗口已结束/已释放，无法跳转到原窗口；可查看详情或在 Run / 工单中确认完成'
       const headlessMessage =
-        '远端没有可定位的执行窗口（可能为 headless 环境），无法跳转；可查看详情或在 Run / 工单中确认完成'
+        '远端环境为 headless，没有可显示在本机的窗口，无法跳转；可查看详情或在 Run / 工单中确认完成'
+      const endedHeadlessMessage =
+        '执行窗口已结束/已释放，且远端环境为 headless，没有可显示在本机的窗口，无法跳转到原窗口；可查看详情或在 Run / 工单中确认完成'
       if (host.key === LOCAL_HOST) {
         const matchingSession = liveSessions.find(
           (session) =>
@@ -1947,14 +1989,27 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (windowEnded) return { ok: false, message: endedMessage }
         return { ok: false, message: '没有可定位的窗口或工作区' }
       }
+      let remoteDesktopWindow: boolean | null = null
+      try {
+        remoteDesktopWindow = statusDesktopWindowAvailability(await osaCli.status(host.key, { force: true }))
+      } catch (err) {
+        orca.log(`openRunSelection status failed: ${(err as Error).message}`)
+      }
+      if (remoteDesktopWindow === false) {
+        return { ok: false, message: windowEnded ? endedHeadlessMessage : headlessMessage }
+      }
       if (windowEnded) {
         if (workspace) {
           try {
-            await osaCli.activateWorktree(host.key, workspace)
+            const activated = await osaCli.activateWorktree(host.key, workspace)
+            if (worktreeActivateUnavailable(activated)) {
+              orca.log('openRunSelection worktree.activate reported no available host window')
+              return { ok: false, message: endedMessage }
+            }
             return {
               ok: true,
               message:
-                '执行窗口已结束/已释放，无法跳转到原窗口；已激活仍存在的远端工作区，可查看详情或在 Run / 工单中确认完成'
+                '执行窗口已结束/已释放，无法跳转到原窗口；已请求远端打开仍存在的工作区，可查看详情或在 Run / 工单中确认完成'
             }
           } catch (err) {
             orca.log(`openRunSelection worktree.activate failed: ${(err as Error).message}`)
@@ -1964,8 +2019,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (handle) {
         try {
-          await osaCli.switchTerminal(host.key, handle)
-          return { ok: true, message: '已切换到远端执行者窗口' }
+          const switched = await osaCli.switchTerminal(host.key, handle)
+          if (!terminalSwitchUnconfirmed(switched)) {
+            return { ok: true, message: '已切换到远端执行者窗口' }
+          }
+          orca.log('openRunSelection terminal.switch was not confirmed')
         } catch (err) {
           orca.log(`openRunSelection terminal.switch failed: ${(err as Error).message}`)
           // Try activating the worktree next.
@@ -1973,16 +2031,26 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (workspace) {
         try {
-          await osaCli.activateWorktree(host.key, workspace)
-          return { ok: true, message: '已激活远端工作区' }
+          const activated = await osaCli.activateWorktree(host.key, workspace)
+          if (!worktreeActivateUnavailable(activated)) {
+            return { ok: true, message: '已请求远端打开工作区' }
+          }
+          orca.log('openRunSelection worktree.activate reported no available host window')
         } catch (err) {
           orca.log(`openRunSelection worktree.activate failed: ${(err as Error).message}`)
         }
       }
-      if (!handle && !workspace) return { ok: false, message: headlessMessage }
+      if (!handle && !workspace) {
+        return {
+          ok: false,
+          message:
+            '没有可定位的远端执行窗口或工作区（可能已结束/已释放）；可查看详情或在 Run / 工单中确认完成'
+        }
+      }
       return {
         ok: false,
-        message: '未能自动定位远端执行窗口或工作区（窗口可能已结束/已释放或为 headless 环境）；可查看详情或在 Run / 工单中确认完成'
+        message:
+          '未能自动定位远端执行窗口或工作区（窗口可能已结束/已释放或无法在本机显示）；可查看详情或在 Run / 工单中确认完成'
       }
     } catch (err) {
       return { ok: false, message: errorMessage(err, '打开失败') }
@@ -2075,7 +2143,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const reviewPriority = [
       ...new Set(
         lastRunCards
-          .filter((card) => card.bucket === 'review' && card.runId)
+          .filter(
+            (card) =>
+              (card.bucket === 'review' || card.bucket === 'working') && card.runId
+          )
           .map((card) => card.runId!)
       )
     ]
