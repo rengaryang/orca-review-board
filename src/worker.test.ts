@@ -498,7 +498,7 @@ test('includeRemoteHosts/includeBots settings control host discovery and Bot rea
   await worker.deactivate()
 })
 
-test('board.get(refresh=true) returns quickly from cache while a slow remote revalidates, then times out with a stale warning', async () => {
+test('board.get(refresh=true) returns quickly from cache while a slow remote revalidates, keeping cache without warning', async () => {
   workerModule.__setRefreshTimingForTests({
     refreshBudgetMs: 250,
     boardGetWaitMs: 60,
@@ -548,6 +548,7 @@ test('board.get(refresh=true) returns quickly from cache while a slow remote rev
   assert.equal(first.counts.review, 2)
   assert.equal(remoteCalls, 1)
 
+  const postsBeforeSlow = worker.posts.length
   slow = true
   const startedAt = Date.now()
   const cached = await worker.request('board.get', { refresh: true })
@@ -560,6 +561,67 @@ test('board.get(refresh=true) returns quickly from cache while a slow remote rev
   assert.ok(slowOptions?.deadlineAt && slowOptions.deadlineAt <= startedAt + 500)
   assert.ok(slowOptions?.signal instanceof AbortSignal)
 
+  await waitForCondition(() => worker.posts.length >= postsBeforeSlow + 2)
+  assert.equal(slowOptions?.signal?.aborted, true)
+  const finalSnap = latestPostedSnapshot(worker)!
+  assert.ok(finalSnap.cards.some((card) => card.id === 'local::l1'))
+  assert.ok(finalSnap.cards.some((card) => card.id === 'cndev::r1'), 'stale remote sessions stay visible')
+  assert.equal(finalSnap.hosts.find((host) => host.key === 'cndev')?.error, null)
+  assert.equal(finalSnap.hosts.find((host) => host.key === 'cndev')?.stale, true)
+  assert.equal(
+    finalSnap.warnings.some((warning) => warning.includes('cndev') && warning.includes('同步失败')),
+    false
+  )
+  assert.equal(remoteCalls, 2)
+  await worker.deactivate()
+})
+
+test('a cached remote that fails its budget warns only once the cache becomes long stale', async () => {
+  workerModule.__setRefreshTimingForTests({
+    refreshBudgetMs: 180,
+    boardGetWaitMs: 60,
+    remoteHostTtlMs: 0,
+    manualRemoteMinAgeMs: 0,
+    remoteFailureBackoffMs: 0,
+    remoteStaleWarnMs: 30
+  })
+  const remoteHost = makeRemoteHost()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [makeSession('local::l1', { rawState: 'done', title: '本机待审', lastAssistantMessage: '本机回复' })]
+  }
+  let slow = false
+  const cli = makeMockCli(sessionsRef, {
+    discovery: { hosts: [LOCAL_HOST_INFO, remoteHost], warnings: [] },
+    remote: {
+      cndev: (host) => {
+        if (slow) return slowRemote()
+        return {
+          host,
+          ok: true,
+          sessions: [
+            makeSession('cndev::r1', {
+              rawState: 'done',
+              sessionId: 'r1',
+              env: 'cndev',
+              title: '远端待审',
+              lastAssistantMessage: '远端回复',
+              worktreeId: ''
+            })
+          ]
+        }
+      }
+    }
+  })
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  })
+
+  const first = await worker.request('board.get', { refresh: true })
+  assert.equal(first.counts.review, 2)
+  await sleep(50)
+  slow = true
+  await worker.request('board.get', { refresh: true })
   await waitForCondition(() =>
     worker.posts.some(
       (post) =>
@@ -567,14 +629,11 @@ test('board.get(refresh=true) returns quickly from cache while a slow remote rev
         Boolean((post.payload as BoardSnapshot).hosts.find((host) => host.key === 'cndev')?.error)
     )
   )
-  assert.equal(slowOptions?.signal?.aborted, true)
   const finalSnap = latestPostedSnapshot(worker)!
-  assert.ok(finalSnap.cards.some((card) => card.id === 'local::l1'))
   assert.ok(finalSnap.cards.some((card) => card.id === 'cndev::r1'), 'stale remote sessions stay visible')
   assert.ok(finalSnap.hosts.find((host) => host.key === 'cndev')?.error?.includes('超时'))
   assert.ok(finalSnap.warnings.some((warning) => warning.includes('cndev') && warning.includes('超时')))
   assert.ok(finalSnap.warnings.some((warning) => warning.includes('上次缓存')))
-  assert.equal(remoteCalls, 2)
   await worker.deactivate()
 })
 
@@ -841,5 +900,64 @@ test('a slow remote on first load never delays local cards and times out with a 
   assert.ok(finalSnap.cards.some((card) => card.id === 'local::l1'))
   assert.ok(finalSnap.hosts.find((host) => host.key === 'cndev')?.error?.includes('超时'))
   assert.ok(finalSnap.warnings.some((warning) => warning.includes('cndev') && warning.includes('超时')))
+  await worker.deactivate()
+})
+
+test('background refreshes rotate four remote hosts one at a time with a widened budget and no 5s timeout warnings', async () => {
+  workerModule.__setRefreshTimingForTests({
+    initialRefresh: false,
+    refreshBudgetMs: 20_000,
+    remoteHostsPerRefresh: 1,
+    remoteHostTtlMs: 60_000,
+    remoteFailureBackoffMs: 0,
+    eventDebounceMs: 1,
+    eventRefreshThrottleMs: 1
+  })
+  const remoteKeys = ['cndev', 'cndev-rengar', 'homelab', 'homelab-studio']
+  const remotes = remoteKeys.map((key) => makeRemoteHost(key))
+  const sessionsRef: { list: LiveSession[] } = { list: [makeSession('local::l1', { rawState: 'working' })] }
+  const readOrder: string[] = []
+  const deadlines: number[] = []
+  const cli = makeMockCli(sessionsRef, {
+    discovery: { hosts: [LOCAL_HOST_INFO, ...remotes], warnings: [] },
+    remote: Object.fromEntries(
+      remotes.map((host) => [
+        host.key,
+        async (remoteHost: BoardHost, opts: ReadOptions): Promise<HostRead> => {
+          readOrder.push(remoteHost.key)
+          deadlines.push(opts.deadlineAt ?? 0)
+          return { host: remoteHost, ok: true, sessions: [] }
+        }
+      ])
+    )
+  })
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+
+  const event = { workspaceId: null, paneKey: 'p-1', state: 'done' as const, receivedAt: Date.now() }
+  for (let index = 1; index <= 4; index += 1) {
+    const startedAt = Date.now()
+    await worker.emit('agent.status.changed', event)
+    await waitForCondition(() => readOrder.length >= index)
+    assert.equal(readOrder.length, index, 'one background refresh reads only one due remote host')
+    assert.ok(
+      deadlines[index - 1] - startedAt > 5_000,
+      'remote reads should use the widened refresh budget, not the old 5s window'
+    )
+    await sleep(20)
+  }
+  assert.deepEqual([...new Set(readOrder)].sort(), [...remoteKeys].sort())
+
+  // Within the 60s TTL another background refresh does not re-read any remote host.
+  await worker.emit('agent.status.changed', event)
+  await sleep(80)
+  assert.equal(readOrder.length, 4)
+
+  const finalSnap = latestPostedSnapshot(worker)!
+  assert.ok(finalSnap.hosts.every((host) => host.error === null))
+  assert.equal(
+    finalSnap.warnings.some((warning) => warning.includes('同步失败') || warning.includes('5 秒')),
+    false
+  )
   await worker.deactivate()
 })

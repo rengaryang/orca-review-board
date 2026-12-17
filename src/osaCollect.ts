@@ -1,7 +1,13 @@
 import path from 'node:path'
-import { hostEnvironment, type OsaCli } from './osaCli'
+import { hostEnvironment, type OsaCli, type ReadOptions as OsaReadOptions } from './osaCli'
 import {
+  ACTIVE_RUN_DETAIL_CACHE_TTL_MS,
   COMPLETED_TASK_STATUSES,
+  DEFAULT_DETAIL_RUNS_PER_HOST,
+  DEFAULT_INBOX_LIMIT,
+  RUN_DETAIL_CACHE_TTL_MS,
+  RUN_HISTORY_MAX_AGE_MS,
+  RUN_METADATA_CACHE_TTL_MS,
   blockedQuestion,
   isSystemReceipt,
   pendingReviewDate,
@@ -18,6 +24,20 @@ import { hostLabel, LOCAL_HOST, type BoardHost } from './protocol'
 export interface CollectOptions {
   limit?: number
   force?: boolean
+  /** Include historical Runs (used only when the user explicitly opens history). */
+  includeHistory?: boolean
+  /** Age after which settled/actionable items are treated as history. */
+  historyMaxAgeMs?: number
+  inboxLimit?: number
+  maxDetailedRuns?: number
+  metadataTtlMs?: number
+  detailTtlMs?: number
+  activeDetailTtlMs?: number
+  cache?: RunCollectionCache
+  deadlineAt?: number
+  hostDeadlineMs?: number
+  signal?: AbortSignal
+  now?: number
 }
 
 export interface HostRunCollection {
@@ -30,6 +50,32 @@ export interface HostRunCollection {
   warnings: string[]
   more: boolean
   error?: string
+  fetchedAt?: number
+}
+
+export interface HostMetadataCacheEntry {
+  at: number
+  workspaces: WorkspaceView[]
+  projects: RunProjectView[]
+  agents: RunAgentOption[]
+  terminals: Record<string, any>[]
+}
+
+export interface RunDetailCacheEntry {
+  updatedAt: string
+  at: number
+  active: boolean
+  tasks: Record<string, any>[]
+  workers: Record<string, any>[]
+}
+
+export interface RunCollectionCache {
+  metadata: Map<string, HostMetadataCacheEntry>
+  details: Map<string, RunDetailCacheEntry>
+}
+
+export function createRunCollectionCache(): RunCollectionCache {
+  return { metadata: new Map(), details: new Map() }
 }
 
 export interface RunReadInput {
@@ -277,18 +323,41 @@ export function readRunFromRaw(input: RunReadInput): RunView {
   }
 }
 
-async function workersFor(cli: OsaCli, env: string | undefined, runId: string, force?: boolean): Promise<Record<string, any>[]> {
+async function workersFor(
+  cli: OsaCli,
+  env: string | undefined,
+  runId: string,
+  readOptions: OsaReadOptions
+): Promise<Record<string, any>[]> {
   const workers: Record<string, any>[] = []
   let cursor = ''
   const seenCursors = new Set<string>()
   do {
-    const page = await cli.workerList(env, runId, cursor, { force })
+    const page = await cli.workerList(env, runId, cursor, readOptions)
     workers.push(...page.workers)
     cursor = page.nextCursor
     if (cursor && seenCursors.has(cursor)) break
     if (cursor) seenCursors.add(cursor)
   } while (cursor)
   return workers
+}
+
+function runUpdatedAt(rawRun: Record<string, any>): string {
+  return normalizeTime(rawRun.updated_at || rawRun.updatedAt || rawRun.created_at || rawRun.createdAt)
+}
+
+function runUpdatedMs(rawRun: Record<string, any>): number {
+  const ms = Date.parse(runUpdatedAt(rawRun))
+  return Number.isFinite(ms) ? ms : 0
+}
+
+function runIsActive(tasks: Record<string, any>[], workers: Record<string, any>[]): boolean {
+  const activeStatuses = new Set(['pending', 'ready', 'dispatched'])
+  if (tasks.some((task) => activeStatuses.has(String(task.status || '')))) return true
+  return workers.some((worker) => {
+    const projection = worker.projection && typeof worker.projection === 'object' ? worker.projection : {}
+    return String(projection.liveness?.verdict || worker.liveness || '') === 'live'
+  })
 }
 
 export async function collectHostRuns(
@@ -311,7 +380,22 @@ export async function collectHostRuns(
   }
   const env = hostEnvironment(host)
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 40)))
-  const readOptions = { force: options.force }
+  const nowMs = options.now ?? Date.now()
+  const budgetDeadlineAt =
+    options.deadlineAt !== undefined || options.hostDeadlineMs !== undefined
+      ? Math.min(
+          options.deadlineAt ?? Number.POSITIVE_INFINITY,
+          options.hostDeadlineMs !== undefined ? nowMs + options.hostDeadlineMs : Number.POSITIVE_INFINITY
+        )
+      : undefined
+  if (budgetDeadlineAt !== undefined && budgetDeadlineAt <= nowMs) {
+    return { ...empty, error: '刷新时间预算已用尽' }
+  }
+  const readOptions: OsaReadOptions = {
+    force: options.force,
+    ...(budgetDeadlineAt !== undefined ? { deadlineAt: budgetDeadlineAt } : {}),
+    ...(options.signal ? { signal: options.signal } : {})
+  }
   const warnings: string[] = []
 
   let rawRuns: Record<string, any>[] = []
@@ -332,66 +416,162 @@ export async function collectHostRuns(
     return { ...empty, error: error instanceof Error ? error.message : String(error) }
   }
 
-  const [inboxResult, worktreesResult, projectsResult, terminalsResult, agentsResult] = await Promise.all([
-    cli.inbox(env, { ...readOptions, limit: 1000 }).catch((error) => {
+  const inboxLimit = Math.max(1, Math.min(1000, Math.trunc(options.inboxLimit ?? DEFAULT_INBOX_LIMIT)))
+  const cache = options.cache
+  const metadataTtlMs = options.metadataTtlMs ?? RUN_METADATA_CACHE_TTL_MS
+  const cachedMetadata = cache?.metadata.get(host.key)
+  const useCachedMetadata = Boolean(
+    !options.force && cachedMetadata && nowMs - cachedMetadata.at < metadataTtlMs
+  )
+  const inboxPromise = cli
+    .inbox(env, { ...readOptions, limit: inboxLimit })
+    .catch((error) => {
       warnings.push(`消息读取失败：${error instanceof Error ? error.message : String(error)}`)
       return { messages: [] as Record<string, any>[] }
-    }),
-    cli.worktreeList(env, readOptions).catch((error) => {
-      warnings.push(`工作区列表读取失败：${error instanceof Error ? error.message : String(error)}`)
-      return { worktrees: [] as Record<string, any>[] }
-    }),
-    cli.projectList(env, readOptions).catch((error) => {
-      warnings.push(`项目列表读取失败：${error instanceof Error ? error.message : String(error)}`)
-      return { projects: [] as Record<string, any>[] }
-    }),
-    cli.terminalList(env, readOptions).catch(() => ({ terminals: [] as Record<string, any>[] })),
-    cli.agentInstalled(env, '', readOptions).catch(() => ({ agents: [] as Record<string, any>[] }))
-  ])
-
-  const projects: RunProjectView[] = (Array.isArray(projectsResult.projects) ? projectsResult.projects : []).map(
-    (project: Record<string, any>) => ({
-      id: String(project.id || ''),
-      name: String(project.displayName || project.name || project.id || ''),
-      host: host.key
     })
-  )
-  const workspaces: WorkspaceView[] = (Array.isArray(worktreesResult.worktrees) ? worktreesResult.worktrees : []).map(
-    (worktree: Record<string, any>) => {
-      const project = String(worktree.projectId || worktree.repoId || '')
-      return {
-        id: String(worktree.id || ''),
-        name: String(worktree.displayName || path.basename(worktree.path || worktree.id || '') || worktree.id || ''),
-        path: String(worktree.path || ''),
-        project,
-        projectName: projects.find((candidate) => candidate.id === project)?.name || project,
+
+  let projects: RunProjectView[]
+  let workspaces: WorkspaceView[]
+  let terminals: Record<string, any>[]
+  let agents: RunAgentOption[]
+  let inboxResult: { messages: Record<string, any>[] }
+  if (useCachedMetadata && cachedMetadata) {
+    inboxResult = await inboxPromise
+    projects = cachedMetadata.projects
+    workspaces = cachedMetadata.workspaces
+    terminals = cachedMetadata.terminals
+    agents = cachedMetadata.agents
+  } else {
+    const [inbox, worktreesResult, projectsResult, terminalsResult, agentsResult] = await Promise.all([
+      inboxPromise,
+      cli.worktreeList(env, readOptions).catch((error) => {
+        warnings.push(`工作区列表读取失败：${error instanceof Error ? error.message : String(error)}`)
+        return { worktrees: [] as Record<string, any>[], failed: true }
+      }),
+      cli.projectList(env, readOptions).catch((error) => {
+        warnings.push(`项目列表读取失败：${error instanceof Error ? error.message : String(error)}`)
+        return { projects: [] as Record<string, any>[], failed: true }
+      }),
+      cli.terminalList(env, readOptions).catch(() => ({ terminals: [] as Record<string, any>[], failed: true })),
+      cli.agentInstalled(env, '', readOptions).catch(() => ({ agents: [] as Record<string, any>[], failed: true }))
+    ])
+    inboxResult = inbox
+
+    projects = (Array.isArray(projectsResult.projects) ? projectsResult.projects : []).map(
+      (project: Record<string, any>) => ({
+        id: String(project.id || ''),
+        name: String(project.displayName || project.name || project.id || ''),
         host: host.key
+      })
+    )
+    workspaces = (Array.isArray(worktreesResult.worktrees) ? worktreesResult.worktrees : []).map(
+      (worktree: Record<string, any>) => {
+        const project = String(worktree.projectId || worktree.repoId || '')
+        return {
+          id: String(worktree.id || ''),
+          name: String(worktree.displayName || path.basename(worktree.path || worktree.id || '') || worktree.id || ''),
+          path: String(worktree.path || ''),
+          project,
+          projectName: projects.find((candidate) => candidate.id === project)?.name || project,
+          host: host.key
+        }
       }
+    )
+    terminals = Array.isArray(terminalsResult.terminals) ? terminalsResult.terminals : []
+    agents = (Array.isArray(agentsResult.agents) ? agentsResult.agents : [])
+      .filter((agent: Record<string, any>) => typeof agent?.id === 'string' && agent.id.trim())
+      .map((agent: Record<string, any>) => ({
+        id: String(agent.id).trim(),
+        name: String(agent.name || agent.id).trim(),
+        host: host.key
+      }))
+    const metadataComplete = !(
+      (worktreesResult as { failed?: boolean }).failed ||
+      (projectsResult as { failed?: boolean }).failed ||
+      (terminalsResult as { failed?: boolean }).failed ||
+      (agentsResult as { failed?: boolean }).failed
+    )
+    if (cache && metadataComplete) {
+      cache.metadata.set(host.key, { at: nowMs, workspaces, projects, agents, terminals })
     }
-  )
-  const terminals: Record<string, any>[] = Array.isArray(terminalsResult.terminals) ? terminalsResult.terminals : []
-  const agents: RunAgentOption[] = (Array.isArray(agentsResult.agents) ? agentsResult.agents : [])
-    .filter((agent: Record<string, any>) => typeof agent?.id === 'string' && agent.id.trim())
-    .map((agent: Record<string, any>) => ({
-      id: String(agent.id).trim(),
-      name: String(agent.name || agent.id).trim(),
-      host: host.key
-    }))
+  }
   const inboxMessages: Record<string, any>[] = Array.isArray(inboxResult.messages) ? inboxResult.messages : []
   const runs: RunView[] = []
 
-  for (let index = 0; index < rawRuns.length; index += 4) {
+  const includeHistory = options.includeHistory === true
+  const historyMaxAgeMs = options.historyMaxAgeMs ?? RUN_HISTORY_MAX_AGE_MS
+  const historyCutoff = historyMaxAgeMs > 0 ? nowMs - historyMaxAgeMs : Number.NEGATIVE_INFINITY
+  const detailKey = (rawRun: Record<string, any>): string => `${host.key}::${String(rawRun.id || '')}`
+  const candidates = includeHistory
+    ? [...rawRuns]
+    : rawRuns.filter((rawRun) => {
+        const cached = cache?.details.get(detailKey(rawRun))
+        if (cached?.active) return true
+        const updatedMs = runUpdatedMs(rawRun)
+        return updatedMs <= 0 || updatedMs >= historyCutoff
+      })
+  const maxDetailedRuns = Math.max(
+    1,
+    Math.min(200, Math.trunc(options.maxDetailedRuns ?? DEFAULT_DETAIL_RUNS_PER_HOST))
+  )
+  candidates.sort((left, right) => {
+    const leftActive = cache?.details.get(detailKey(left))?.active ? 1 : 0
+    const rightActive = cache?.details.get(detailKey(right))?.active ? 1 : 0
+    if (leftActive !== rightActive) return rightActive - leftActive
+    return runUpdatedMs(right) - runUpdatedMs(left)
+  })
+  const detailedRawRuns = candidates.slice(0, maxDetailedRuns)
+  const detailTtlMs = options.detailTtlMs ?? RUN_DETAIL_CACHE_TTL_MS
+  const activeDetailTtlMs = options.activeDetailTtlMs ?? ACTIVE_RUN_DETAIL_CACHE_TTL_MS
+  const detailConcurrency = 2
+
+  for (let index = 0; index < detailedRawRuns.length; index += detailConcurrency) {
     const batch = await Promise.all(
-      rawRuns.slice(index, index + 4).map(async (rawRun) => {
+      detailedRawRuns.slice(index, index + detailConcurrency).map(async (rawRun) => {
+        const key = detailKey(rawRun)
+        const updatedAt = runUpdatedAt(rawRun)
+        const cached = cache?.details.get(key)
+        let rawTasks: Record<string, any>[]
+        let rawWorkers: Record<string, any>[]
+        const cacheFresh = Boolean(
+          cached &&
+            cached.updatedAt === updatedAt &&
+            nowMs - cached.at < (cached.active ? activeDetailTtlMs : detailTtlMs)
+        )
+        if (!options.force && cached && cacheFresh) {
+          rawTasks = cached.tasks
+          rawWorkers = cached.workers
+        } else {
+          try {
+            const [tasksResponse, workers] = await Promise.all([
+              cli.taskList(env, rawRun.id, readOptions),
+              workersFor(cli, env, rawRun.id, readOptions)
+            ])
+            rawTasks = tasksResponse.tasks
+            rawWorkers = workers
+            cache?.details.set(key, {
+              updatedAt,
+              at: nowMs,
+              active: runIsActive(rawTasks, rawWorkers),
+              tasks: rawTasks,
+              workers: rawWorkers
+            })
+          } catch (error) {
+            if (cached) {
+              warnings.push(`${rawRun.id} 刷新失败，展示缓存：${error instanceof Error ? error.message : String(error)}`)
+              rawTasks = cached.tasks
+              rawWorkers = cached.workers
+            } else {
+              warnings.push(`${rawRun.id} 读取失败：${error instanceof Error ? error.message : String(error)}`)
+              return null
+            }
+          }
+        }
         try {
-          const [tasksResponse, rawWorkers] = await Promise.all([
-            cli.taskList(env, rawRun.id, readOptions),
-            workersFor(cli, env, rawRun.id, options.force)
-          ])
           const view = readRunFromRaw({
             host,
             rawRun,
-            rawTasks: tasksResponse.tasks,
+            rawTasks,
             rawWorkers,
             rawMessages: inboxMessages,
             workspaces,
@@ -433,7 +613,8 @@ export async function collectHostRuns(
     projects,
     agents,
     warnings,
-    more
+    more,
+    fetchedAt: Date.now()
   }
 }
 

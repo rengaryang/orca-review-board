@@ -1,9 +1,10 @@
 import { assert, describe, test } from 'orca/testing'
 import { OsaCli, assertCommandAllowed, type ExecResult, type OsaRunJson, type OsaRunText } from './osaCli'
-import { collectHostRuns, collectRunsAcrossHosts } from './osaCollect'
+import { collectHostRuns, collectRunsAcrossHosts, createRunCollectionCache } from './osaCollect'
 import { buildRunDetail, formatWorkerRead, resolveRunSelection } from './osaDetail'
 import { LOCAL_HOST_INFO } from './orcaCli'
 import type { BoardHost } from './protocol'
+import { createCliLimiter } from './cliLimiter'
 
 const REMOTE_HOST: BoardHost = {
   key: 'cndev',
@@ -539,5 +540,205 @@ describe('Run detail and worker-read history', () => {
     assert.equal(history.cursor, 'c1')
     assert.match(history.text, /\[工具 bash\]/)
     assert.match(history.text, /ok/)
+  })
+})
+
+describe('Run collection caching, history filtering and CLI budgets', () => {
+  function sqliteUtc(ms: number): string {
+    const date = new Date(ms)
+    const pad = (value: number): string => String(value).padStart(2, '0')
+    return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} ${pad(
+      date.getUTCHours()
+    )}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`
+  }
+
+  test('collectHostRuns caches host metadata and unchanged run details, keeps inbox small, and loads history on demand', async () => {
+    const now = Date.now()
+    const recent = sqliteUtc(now - 10 * 60 * 1000)
+    const old = sqliteUtc(now - 10 * 24 * 60 * 60 * 1000)
+    const { cli, calls } = makeCli((args) => {
+      const cmd = commandOf(args)
+      switch (cmd) {
+        case 'orchestration run-list':
+          return {
+            runs: [
+              { id: 'run_recent', objective: '近期阻塞', updated_at: recent, coordinator_handle: 'orca_session_id:router_1' },
+              { id: 'run_old', objective: '历史阻塞', updated_at: old, coordinator_handle: 'orca_session_id:router_1' }
+            ],
+            nextCursor: ''
+          }
+        case 'orchestration inbox':
+          return { messages: [] }
+        case 'worktree list':
+          return { worktrees: [{ id: 'wt-1', displayName: '前端改版', path: '/repo', projectId: 'p1' }] }
+        case 'project list':
+          return { projects: [{ id: 'p1', displayName: 'Acme' }] }
+        case 'terminal list':
+          return { terminals: [] }
+        case 'agent installed':
+          return { agents: [{ id: 'codex', name: 'Codex' }] }
+        case 'orchestration task-list':
+          return {
+            tasks: [
+              {
+                id: `task_${argValue(args, '--run')}`,
+                run_id: argValue(args, '--run'),
+                task_title: argValue(args, '--run') === 'run_old' ? '历史阻塞任务' : '近期阻塞任务',
+                status: 'blocked',
+                result: '{"body":"问题：是否继续？"}',
+                updated_at: argValue(args, '--run') === 'run_old' ? old : recent
+              }
+            ]
+          }
+        case 'orchestration worker-list':
+          return { workers: [], page: { nextCursor: '' } }
+        default:
+          throw new Error(`unexpected ${cmd}`)
+      }
+    })
+    const cache = createRunCollectionCache()
+    const first = await collectHostRuns(cli, LOCAL_HOST_INFO, { limit: 10, cache, now })
+    assert.equal(first.ok, true)
+    assert.deepEqual(first.runs.map((run) => run.runId), ['run_recent'])
+    const inboxCalls = calls.filter((args) => commandOf(args) === 'orchestration inbox')
+    assert.equal(inboxCalls.length, 1)
+    assert.equal(argValue(inboxCalls[0], '--limit'), '100')
+    const taskCallsAfterFirst = calls.filter((args) => commandOf(args) === 'orchestration task-list').length
+    assert.equal(taskCallsAfterFirst, 1)
+    assert.equal(
+      calls.some((args) => commandOf(args) === 'orchestration task-list' && argValue(args, '--run') === 'run_old'),
+      false
+    )
+
+    const metadataBefore = calls.filter((args) =>
+      ['worktree list', 'project list', 'terminal list', 'agent installed'].includes(commandOf(args))
+    ).length
+    const second = await collectHostRuns(cli, LOCAL_HOST_INFO, { limit: 10, cache, now })
+    assert.equal(second.ok, true)
+    assert.equal(
+      calls.filter((args) =>
+        ['worktree list', 'project list', 'terminal list', 'agent installed'].includes(commandOf(args))
+      ).length,
+      metadataBefore,
+      'metadata is reused inside its TTL'
+    )
+    assert.equal(
+      calls.filter((args) => commandOf(args) === 'orchestration task-list').length,
+      taskCallsAfterFirst,
+      'unchanged run details are reused while fresh'
+    )
+
+    const withHistory = await collectHostRuns(cli, LOCAL_HOST_INFO, {
+      limit: 10,
+      cache,
+      now,
+      includeHistory: true
+    })
+    assert.equal(withHistory.ok, true)
+    assert.deepEqual(withHistory.runs.map((run) => run.runId).sort(), ['run_old', 'run_recent'])
+    assert.equal(
+      calls.some((args) => commandOf(args) === 'orchestration task-list' && argValue(args, '--run') === 'run_old'),
+      true
+    )
+  })
+
+  test('collectHostRuns caps detailed runs per cycle and clamps calls to its deadline', async () => {
+    const now = Date.now()
+    const recent = new Date(now - 60_000).toISOString()
+    const timeouts: (number | undefined)[] = []
+    const run: OsaRunJson = async (args, timeoutMs) => {
+      timeouts.push(timeoutMs)
+      const cmd = commandOf(args)
+      if (cmd === 'orchestration run-list') {
+        return {
+          ok: true,
+          result: {
+            runs: [1, 2, 3].map((index) => ({
+              id: `run_${index}`,
+              objective: `Run ${index}`,
+              updated_at: recent
+            })),
+            nextCursor: ''
+          }
+        }
+      }
+      if (cmd === 'orchestration inbox') return { ok: true, result: { messages: [] } }
+      if (cmd === 'orchestration task-list') return { ok: true, result: { tasks: [] } }
+      if (cmd === 'orchestration worker-list') return { ok: true, result: { workers: [], page: { nextCursor: '' } } }
+      if (cmd === 'worktree list') return { ok: true, result: { worktrees: [] } }
+      if (cmd === 'project list') return { ok: true, result: { projects: [] } }
+      if (cmd === 'terminal list') return { ok: true, result: { terminals: [] } }
+      if (cmd === 'agent installed') return { ok: true, result: { agents: [] } }
+      return { ok: false, error: `unexpected ${cmd}` }
+    }
+    const cli = new OsaCli({ run, now: () => now, cacheTtlMs: 0 })
+    const deadlineAt = now + 800
+    const outcome = await collectHostRuns(cli, LOCAL_HOST_INFO, {
+      limit: 10,
+      maxDetailedRuns: 1,
+      deadlineAt,
+      now
+    })
+    assert.equal(outcome.ok, true)
+    assert.equal(outcome.runs.length, 1)
+    assert.equal(outcome.runs[0].runId, 'run_1')
+    assert.ok(timeouts.length > 0)
+    assert.ok(timeouts.every((timeout) => typeof timeout === 'number' && timeout <= 800))
+
+    const expired = await collectHostRuns(cli, LOCAL_HOST_INFO, { limit: 10, deadlineAt: now - 1, now })
+    assert.equal(expired.ok, false)
+    assert.match(expired.error || '', /预算/)
+  })
+
+  test('OsaCli clamps read timeouts to deadlineAt and refuses expired budgets before spawning', async () => {
+    let clock = 1_000
+    const timeouts: (number | undefined)[] = []
+    const run: OsaRunJson = async (args, timeoutMs) => {
+      timeouts.push(timeoutMs)
+      const cmd = commandOf(args)
+      if (cmd === 'orchestration run-list') return { ok: true, result: { runs: [], nextCursor: '' } }
+      return { ok: false, error: `unexpected ${cmd}` }
+    }
+    const runText: OsaRunText = async () => ({ ok: true, stdout: 'Orca CLI 1.4.312\n' })
+    const cli = new OsaCli({ run, runText, now: () => clock, cacheTtlMs: 0 })
+    await cli.runList(undefined, 5, '', { deadlineAt: clock + 400 })
+    assert.ok(timeouts.length === 1)
+    assert.ok((timeouts[0] || 0) <= 400)
+
+    clock += 500
+    let error: unknown
+    try {
+      await cli.runList(undefined, 5, '', { deadlineAt: clock })
+    } catch (err) {
+      error = err
+    }
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /预算/)
+    assert.equal(timeouts.length, 1, 'expired budgets do not spawn a CLI process')
+  })
+
+  test('shared CLI limiter caps concurrent orchestration CLI calls', async () => {
+    const limiter = createCliLimiter(2)
+    let active = 0
+    let maxActive = 0
+    const run: OsaRunJson = async (args) => {
+      const cmd = commandOf(args)
+      if (cmd === 'orchestration run-list') {
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        await new Promise((resolve) => setTimeout(resolve, 8))
+        active -= 1
+        return { ok: true, result: { runs: [], nextCursor: '' } }
+      }
+      return { ok: false, error: `unexpected ${cmd}` }
+    }
+    const cli = new OsaCli({ run, limiter, concurrency: 5, cacheTtlMs: 0 })
+    await Promise.all([
+      cli.runList(undefined, 1),
+      cli.runList('cndev', 1),
+      cli.runList('homelab', 1),
+      cli.runList('homelab-studio', 1)
+    ])
+    assert.equal(maxActive <= 2, true, `expected <= 2 concurrent calls, saw ${maxActive}`)
   })
 })

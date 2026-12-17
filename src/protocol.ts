@@ -142,6 +142,8 @@ export interface ReviewCard {
   reviewSinceAt: number | null
   completedAt: number | null
   /** Run / ticket fields (present on cards derived from Orca orchestration Runs). */
+  /** Old Run/ticket history; never mixed into the main review queue or counts. */
+  historical?: boolean
   runId?: string
   runName?: string
   taskId?: string
@@ -206,6 +208,10 @@ export interface HostOption {
   workingCount: number
   /** Why the last read of this host failed; `null` when it succeeded or has not run yet. */
   error: string | null
+  /** True while a remote read is in flight. */
+  syncing?: boolean
+  /** True when stale cached sessions are shown while the host revalidates. */
+  stale?: boolean
 }
 
 export interface BoardSettingsView {
@@ -334,7 +340,15 @@ declare module 'orca' {
       output: ReplyDetailResult
     }
     'runs.list': {
-      input: { limit?: number; force?: boolean; query?: string; priorityRunIds?: string[] } | undefined
+      input:
+        | {
+            limit?: number
+            force?: boolean
+            query?: string
+            priorityRunIds?: string[]
+            includeHistory?: boolean
+          }
+        | undefined
       output: RunBoardSnapshot
     }
     'runs.detail': {
@@ -364,6 +378,7 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'board.changed': BoardSnapshot
+    'runs.changed': RunBoardSnapshot
     'runs.scan.done': ScanResult
     'runs.doctor.done': DoctorReport
   }

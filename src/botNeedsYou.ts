@@ -4,6 +4,7 @@
 import { environmentArgs, runOrcaJson } from './orcaCli'
 import { hostLabel, type BotDecisionView, type ReviewCard } from './protocol'
 import { hashText } from './state'
+import { getSharedCliLimiter, type CliLimiter } from './cliLimiter'
 
 export interface BotNeedsYouRunnerResult {
   ok: boolean
@@ -63,9 +64,10 @@ export interface BotNeedsYouCollection {
   listFailed: boolean
 }
 
-const READ_CACHE_TTL_MS = 15_000
+const READ_CACHE_TTL_MS = 60_000
+const BOT_LIST_CACHE_TTL_MS = 60_000
 const BOT_ITEM_LIMIT = 100
-const CONCURRENCY = 4
+const CONCURRENCY = 2
 const BOT_LIST_WARNING = 'Bot 列表读取失败'
 
 function isRecord(value: unknown): value is Record<string, any> {
@@ -362,31 +364,43 @@ export interface BotNeedsYouListOptions {
   includeBots?: boolean
   includeRemote?: boolean
   force?: boolean
+  /** Epoch ms by which this read should finish; per-command timeouts are clamped to the remaining budget. */
+  deadlineAt?: number
 }
 
 export class BotNeedsYouClient {
   private readonly run: BotNeedsYouRunner
   private readonly now: () => number
   private readonly cacheTtlMs: number
-  private cache?: { at: number; key: string; value: BotNeedsYouCollection }
+  private readonly botListTtlMs: number
+  private readonly concurrency: number
+  private readonly inFlight = new Map<string, Promise<BotNeedsYouCollection>>()
+  private botListCache?: { at: number; value: { bots: BotNeedsYouBotRow[]; unreachable: string[] } }
+  private readonly botCache = new Map<string, { at: number; value: BotNeedsYouBotResult }>()
 
   constructor(
     options: {
       run?: BotNeedsYouRunner
       now?: () => number
       cacheTtlMs?: number
+      botListTtlMs?: number
+      concurrency?: number
+      limiter?: CliLimiter
     } = {}
   ) {
     const rawRun = options.run ?? runOrcaJson
+    const limiter = options.limiter ?? getSharedCliLimiter()
     this.run = (args, timeoutMs) =>
       Promise.resolve()
-        .then(() => rawRun(args, timeoutMs ?? 15_000))
+        .then(() => limiter.run(() => rawRun(args, timeoutMs ?? 15_000)))
         .catch((error: unknown) => ({
           ok: false,
           error: error instanceof Error ? error.message : String(error)
         }))
     this.now = options.now ?? Date.now
     this.cacheTtlMs = options.cacheTtlMs ?? READ_CACHE_TTL_MS
+    this.botListTtlMs = options.botListTtlMs ?? BOT_LIST_CACHE_TTL_MS
+    this.concurrency = Math.max(1, Math.trunc(options.concurrency ?? CONCURRENCY))
   }
 
   async listNeedsYou(options: BotNeedsYouListOptions = {}): Promise<BotNeedsYouCollection> {
@@ -396,33 +410,95 @@ export class BotNeedsYouClient {
       return { bots: [], items: [], warnings: [], unreachable: [], listFailed: false }
     }
     const cacheKey = `b1|${includeRemote ? 'remote' : 'local'}`
-    if (!options.force && this.cache && this.cache.key === cacheKey && this.now() - this.cache.at < this.cacheTtlMs) {
-      return this.cache.value
+    const existing = this.inFlight.get(cacheKey)
+    if (existing) {
+      if (options.force !== true) return existing
+      return existing.then(() => this.listNeedsYou(options))
     }
-    const listResult = await this.run(['bot', 'list', '--json'])
-    if (!listResult.ok) {
-      const message = listResult.error || '未知错误'
-      return {
-        bots: [],
-        items: [],
-        warnings: [`${BOT_LIST_WARNING}：${message}`],
-        unreachable: [],
-        listFailed: true
+    const pending = this.loadNeedsYou(includeRemote, options.force === true, options.deadlineAt).finally(() => {
+      if (this.inFlight.get(cacheKey) === pending) this.inFlight.delete(cacheKey)
+    })
+    this.inFlight.set(cacheKey, pending)
+    return pending
+  }
+
+  private timeoutFor(defaultMs: number, deadlineAt: number | undefined): number | null {
+    if (deadlineAt === undefined) return defaultMs
+    const remaining = deadlineAt - this.now()
+    if (remaining <= 0) return null
+    return Math.max(1, Math.min(defaultMs, remaining))
+  }
+
+  private async loadNeedsYou(
+    includeRemote: boolean,
+    force: boolean,
+    deadlineAt: number | undefined
+  ): Promise<BotNeedsYouCollection> {
+    const now = this.now()
+    let parsedList: { bots: BotNeedsYouBotRow[]; unreachable: string[] }
+    if (!force && this.botListCache && now - this.botListCache.at < this.botListTtlMs) {
+      parsedList = this.botListCache.value
+    } else {
+      const listTimeout = this.timeoutFor(15_000, deadlineAt)
+      if (listTimeout === null) {
+        return {
+          bots: [],
+          items: [],
+          warnings: [`${BOT_LIST_WARNING}：刷新时间预算已用尽`],
+          unreachable: [],
+          listFailed: true
+        }
       }
+      const listResult = await this.run(['bot', 'list', '--json'], listTimeout)
+      if (!listResult.ok) {
+        const message = listResult.error || '未知错误'
+        return {
+          bots: [],
+          items: [],
+          warnings: [`${BOT_LIST_WARNING}：${message}`],
+          unreachable: [],
+          listFailed: true
+        }
+      }
+      parsedList = parseBotList(listResult.result)
+      this.botListCache = { at: this.now(), value: parsedList }
     }
-    const parsedList = parseBotList(listResult.result)
     const warnings: string[] = []
     if (parsedList.unreachable.length > 0) {
       warnings.push(`部分 Bot 环境不可达：${parsedList.unreachable.join('、')}`)
     }
     const bots = parsedList.bots.filter((bot) => includeRemote || bot.host === 'local')
     const results: BotNeedsYouBotResult[] = new Array(bots.length)
+    const pending: number[] = []
+    const scope = includeRemote ? 'remote' : 'local'
+    const currentKeys = new Set(bots.map((bot) => `${scope}::${bot.host}::${bot.name}`))
+    for (const key of this.botCache.keys()) {
+      if (key.startsWith(`${scope}::`) && !currentKeys.has(key)) this.botCache.delete(key)
+    }
+    for (let index = 0; index < bots.length; index += 1) {
+      const bot = bots[index]
+      const cacheKey = `${scope}::${bot.host}::${bot.name}`
+      const cached = this.botCache.get(cacheKey)
+      if (!force && cached && this.now() - cached.at < this.cacheTtlMs) {
+        results[index] = cached.value
+      } else {
+        pending.push(index)
+      }
+    }
     let nextIndex = 0
     const worker = async (): Promise<void> => {
-      while (nextIndex < bots.length) {
-        const index = nextIndex
+      while (nextIndex < pending.length) {
+        const index = pending[nextIndex]
         nextIndex += 1
         const bot = bots[index]
+        const cacheKey = `${scope}::${bot.host}::${bot.name}`
+        const timeout = this.timeoutFor(20_000, deadlineAt)
+        if (timeout === null) {
+          const error = '刷新时间预算已用尽'
+          warnings.push(`Bot「${bot.name}」（${hostLabel(bot.host)}）Needs you 读取跳过：${error}`)
+          results[index] = { host: bot.host, botName: bot.name, ok: false, items: [], error }
+          continue
+        }
         const args = [
           'bot',
           'item',
@@ -436,10 +512,11 @@ export class BotNeedsYouClient {
           ...environmentArgs(bot.host),
           '--json'
         ]
-        const response = await this.run(args, 20_000)
+        const response = await this.run(args, timeout)
         if (!response.ok) {
           const error = response.error || '读取失败'
           warnings.push(`Bot「${bot.name}」（${hostLabel(bot.host)}）Needs you 读取失败：${error}`)
+          this.botCache.delete(cacheKey)
           results[index] = { host: bot.host, botName: bot.name, ok: false, items: [], error }
           continue
         }
@@ -457,10 +534,14 @@ export class BotNeedsYouClient {
           (left, right) =>
             right.lastActivityAt - left.lastActivityAt || right.number - left.number
         )
-        results[index] = { host: bot.host, botName: bot.name, ok: true, items }
+        const value: BotNeedsYouBotResult = { host: bot.host, botName: bot.name, ok: true, items }
+        this.botCache.set(cacheKey, { at: this.now(), value })
+        results[index] = value
       }
     }
-    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, bots.length)) }, () => worker()))
+    await Promise.all(
+      Array.from({ length: Math.min(this.concurrency, Math.max(1, pending.length)) }, () => worker())
+    )
     const items: BotNeedsYouItem[] = []
     const seenIds = new Set<string>()
     for (const result of results) {
@@ -478,7 +559,6 @@ export class BotNeedsYouClient {
       unreachable: parsedList.unreachable,
       listFailed: false
     }
-    this.cache = { at: this.now(), key: cacheKey, value }
     return value
   }
 }

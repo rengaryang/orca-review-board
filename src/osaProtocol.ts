@@ -3,10 +3,18 @@
 // (reassess question, replying to a message) call `orchestration send|reply`.
 import type { ReviewBucket, RawAgentState } from './protocol'
 
-export const PLUGIN_VERSION = '0.2.0'
+export const PLUGIN_VERSION = '0.2.1'
 export const SUPPORTED_SCHEMA_VERSION = 1
 export const PLUGIN_ENGINES = '>=1.4.248'
 export const MIN_ORCA_VERSION = '1.4.248'
+
+/** Old blocked/failed/cancelled/completed Run items are treated as history after this window. */
+export const RUN_HISTORY_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000
+export const DEFAULT_INBOX_LIMIT = 100
+export const DEFAULT_DETAIL_RUNS_PER_HOST = 8
+export const RUN_METADATA_CACHE_TTL_MS = 5 * 60 * 1000
+export const RUN_DETAIL_CACHE_TTL_MS = 5 * 60 * 1000
+export const ACTIVE_RUN_DETAIL_CACHE_TTL_MS = 20 * 1000
 
 export const ACTIVE_TASK_STATUSES = new Set(['pending', 'ready', 'dispatched'])
 export const COMPLETED_TASK_STATUSES = new Set(['completed', 'succeeded', 'success', 'done'])
@@ -494,4 +502,6 @@ export interface RunCardDescriptor {
   desiredBucket: ReviewBucket
   /** Resolved history items only become cards if the board already tracks them. */
   trackedOnly?: boolean
+  /** Historical Run/ticket item: hidden from the main queue and counts unless history is explicitly requested. */
+  historical?: boolean
 }

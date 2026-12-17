@@ -51,11 +51,11 @@ const ROOT = '/plugin'
 function manifestFiles(overrides: Record<string, string> = {}): Record<string, string> {
   return {
     [`${ROOT}/orca-plugin.json`]: JSON.stringify({
-      version: '0.2.0',
+      version: '0.2.1',
       engines: { orca: '>=1.4.248' }
     }),
     [`${ROOT}/bundle/manifest.json`]: JSON.stringify({
-      bundleVersion: '0.2.0',
+      bundleVersion: '0.2.1',
       files: {
         'skills/osa-router/SKILL.md': `sha256:${createHash('sha256').update('router skill').digest('hex')}`
       }
@@ -96,7 +96,7 @@ describe('Bundle / skills integrity', () => {
     const good = checkBundle(ROOT, fileProbe(manifestFiles()))
     assert.equal(good.applicable, true)
     assert.equal(good.ok, true)
-    assert.equal(good.version, '0.2.0')
+    assert.equal(good.version, '0.2.1')
     assert.equal(good.skills.length, 1)
     assert.equal(good.skills[0].exists, true)
     assert.equal(good.skills[0].hashOk, true)
@@ -127,7 +127,7 @@ describe('Doctor report', () => {
     })
     assert.equal(report.ok, true)
     assert.equal(report.manifest.compatible, true)
-    assert.equal(report.manifest.version, '0.2.0')
+    assert.equal(report.manifest.version, '0.2.1')
     assert.equal(report.manifest.requiredVersion, '1.4.248')
     assert.equal(report.bundle.applicable, true)
     assert.equal(report.bundle.ok, true)
@@ -203,7 +203,7 @@ describe('Doctor report', () => {
     assert.equal(report.ok, false)
     assert.ok(report.errors.some((error) => error.includes('orca-plugin.json 缺失')))
     assert.ok(report.warnings.some((warning) => warning.includes('可选 host 能力：automation.list')))
-    assert.equal(report.manifest.version, '0.2.0')
+    assert.equal(report.manifest.version, '0.2.1')
     assert.equal(report.manifest.engines, '>=1.4.248')
   })
 })

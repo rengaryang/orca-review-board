@@ -42,7 +42,11 @@ import {
   type PersistedReviewStore
 } from './state'
 import { OsaCli, hostEnvironment } from './osaCli'
-import { collectRunsAcrossHosts, type HostRunCollection } from './osaCollect'
+import {
+  collectRunsAcrossHosts,
+  createRunCollectionCache,
+  type HostRunCollection
+} from './osaCollect'
 import {
   QUEUE_SCAN_INTERVALS,
   SUPPORTED_SCHEMA_VERSION,
@@ -90,19 +94,32 @@ const DOCTOR_KEY = 'review-doctor-v1'
 const BOT_NOTIFY_KEY = 'review-bot-notify-v1'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
-// One refresh has a hard budget shared by every host; slow hosts time out independently.
-const REFRESH_BUDGET_MS = 5_000
+// Background refresh gets a wider budget; slow hosts are refreshed on their own budget and never block others.
+const REFRESH_BUDGET_MS = 20_000
 // board.get never waits longer than this for a refresh (stale-while-revalidate).
-const BOARD_GET_WAIT_MS = 1_000
-// Remote snapshots are reused for longer; stale data stays visible while a slow host revalidates.
-const REMOTE_HOST_TTL_MS = 30_000
+const BOARD_GET_WAIT_MS = 800
+// Remote session snapshots are reused for a minute; stale data stays visible while a slow host revalidates.
+const REMOTE_HOST_TTL_MS = 60_000
 // An explicit refresh still avoids re-reading a remote host that was just read.
 const MANUAL_REMOTE_MIN_AGE_MS = 5_000
-const REMOTE_FAILURE_BACKOFF_MS = 10_000
+const REMOTE_FAILURE_BACKOFF_MS = 60_000
+// A slow host with usable cache is shown as "using cache" instead of immediately warning; warn once stale.
+const REMOTE_STALE_WARN_MS = 180_000
+const REMOTE_HOSTS_PER_REFRESH = 1
+const LOCAL_HOST_TIMEOUT_MS = 15_000
+const REMOTE_HOST_TIMEOUT_MS = 15_000
+const AUX_REFRESH_INTERVAL_MS = 30_000
+const AUX_REFRESH_BUDGET_MS = 20_000
+const AUX_REMOTE_HOSTS_PER_REFRESH = 2
+const RUN_HOST_TTL_MS = 60_000
+const RUN_HOST_STALE_WARN_MS = 300_000
+const RUN_HISTORY_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000
+const SCAN_BUDGET_MS = 30_000
 const EVENT_REFRESH_THROTTLE_MS = 2_000
 const EVENT_SCAN_DEBOUNCE_MS = 2_000
 const DEFAULT_RUN_LIMIT = 20
-const SCAN_RUN_LIMIT = 100
+const HISTORY_RUN_LIMIT = 60
+const SCAN_RUN_LIMIT = 40
 const MAX_RUN_CARDS = 300
 const MAX_BOT_CARDS = 100
 
@@ -119,6 +136,17 @@ export interface RefreshTimingConfig {
   remoteHostTtlMs: number
   manualRemoteMinAgeMs: number
   remoteFailureBackoffMs: number
+  remoteStaleWarnMs: number
+  remoteHostsPerRefresh: number
+  localHostTimeoutMs: number
+  remoteHostTimeoutMs: number
+  auxRefreshIntervalMs: number
+  auxBudgetMs: number
+  auxRemoteHostsPerRefresh: number
+  runHostTtlMs: number
+  runHostStaleWarnMs: number
+  runHistoryMaxAgeMs: number
+  scanBudgetMs: number
   eventRefreshThrottleMs: number
   eventDebounceMs: number
   pollIntervalMs: number
@@ -131,6 +159,17 @@ const DEFAULT_REFRESH_TIMING: RefreshTimingConfig = {
   remoteHostTtlMs: REMOTE_HOST_TTL_MS,
   manualRemoteMinAgeMs: MANUAL_REMOTE_MIN_AGE_MS,
   remoteFailureBackoffMs: REMOTE_FAILURE_BACKOFF_MS,
+  remoteStaleWarnMs: REMOTE_STALE_WARN_MS,
+  remoteHostsPerRefresh: REMOTE_HOSTS_PER_REFRESH,
+  localHostTimeoutMs: LOCAL_HOST_TIMEOUT_MS,
+  remoteHostTimeoutMs: REMOTE_HOST_TIMEOUT_MS,
+  auxRefreshIntervalMs: AUX_REFRESH_INTERVAL_MS,
+  auxBudgetMs: AUX_REFRESH_BUDGET_MS,
+  auxRemoteHostsPerRefresh: AUX_REMOTE_HOSTS_PER_REFRESH,
+  runHostTtlMs: RUN_HOST_TTL_MS,
+  runHostStaleWarnMs: RUN_HOST_STALE_WARN_MS,
+  runHistoryMaxAgeMs: RUN_HISTORY_MAX_AGE_MS,
+  scanBudgetMs: SCAN_BUDGET_MS,
   eventRefreshThrottleMs: EVENT_REFRESH_THROTTLE_MS,
   eventDebounceMs: DEBOUNCE_MS,
   pollIntervalMs: POLL_INTERVAL_MS,
@@ -153,6 +192,8 @@ interface HostReadState {
   error: string | null
   fetchedAt: number
   attemptedAt: number
+  syncing?: boolean
+  lastError?: string | null
 }
 
 interface HostReadOutcome {
@@ -180,6 +221,17 @@ interface CollectedRunsData {
   hostCollections: Map<string, HostRunCollection>
   warnings: string[]
   more: boolean
+}
+
+interface AuxRefreshOptions {
+  hosts: BoardHost[]
+  hostsForCollection?: BoardHost[]
+  settings: FullSettings
+  forceRuns?: boolean
+  includeHistory?: boolean
+  limit?: number
+  maxDetailedRuns?: number
+  background?: boolean
 }
 
 function defaultWorkerSettings(): FullSettings {
@@ -253,7 +305,15 @@ function errorMessage(err: unknown, fallback: string): string {
   return message || fallback
 }
 
-function toHostOption(host: BoardHost, error: string | null): HostOption {
+function isTimeoutOrBudgetError(message: string | null | undefined): boolean {
+  return /超时|预算|timeout|timed out|aborted|取消/i.test(message || '')
+}
+
+function toHostOption(
+  host: BoardHost,
+  error: string | null,
+  extra: { syncing?: boolean; stale?: boolean } = {}
+): HostOption {
   return {
     key: host.key,
     name: host.name,
@@ -261,7 +321,9 @@ function toHostOption(host: BoardHost, error: string | null): HostOption {
     ...(host.sshTarget ? { sshTarget: host.sshTarget } : {}),
     reviewCount: 0,
     workingCount: 0,
-    error
+    error,
+    ...(extra.syncing ? { syncing: true } : {}),
+    ...(extra.stale ? { stale: true } : {})
   }
 }
 
@@ -401,10 +463,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   let discoveryWarnings: string[] = []
   const hostCache = new Map<string, HostReadState>()
   const hostRevisions = new Map<string, number>()
+  const syncingHosts = new Set<string>()
   let lastCommittedHostsSignature = hostListSignature([LOCAL_HOST_INFO])
   let lastCommittedDiscoveryWarnings: string[] = []
 
   let hostRunCollections = new Map<string, HostRunCollection>()
+  const runCollectionCache = createRunCollectionCache()
+  const auxHostAttemptAt = new Map<string, number>()
+  let lastAuxRefreshAt = 0
+  let lastHistoryRefreshAt = 0
   let runStore: PersistedRunStore = normalizeRunStore(null)
   let latestRunSnapshot: RunBoardSnapshot = emptyRunBoardSnapshot(0)
   let latestRunCache: RunBoardSnapshot = emptyRunBoardSnapshot(0)
@@ -437,6 +504,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let refreshPending = false
   let lastRefreshStartedAt = 0
   let activeRefreshAbort: AbortController | null = null
+  let auxRefreshTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
 
   // Only storage read-modify-write (and the in-memory state derived with it) is serialized; CLI reads and remote
@@ -554,7 +622,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureRunStateLoaded()
     const fullSettings = preloadedSettings ?? (await readSettings())
     const { cards: sessionCards } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
-    const visibleRunCards = lastRunCards.filter((card) => !isWorkspaceHidden(card.workspace, fullSettings.hiddenWorkspaces))
+    // Only current/active Run cards enter the main board and its counts; old history stays in Run / 工单.
+    const visibleRunCards = lastRunCards.filter(
+      (card) => !card.historical && !isWorkspaceHidden(card.workspace, fullSettings.hiddenWorkspaces)
+    )
     const cappedRun = capRunCards(visibleRunCards)
     const botCardsAll = botItems
       .map(botItemToReviewCard)
@@ -701,7 +772,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     for (const host of selectedHosts) {
       if (host.kind !== 'remote') continue
       const entry = hostCache.get(host.key)
-      if (!entry || entry.ok) continue
+      if (!entry || entry.ok || !entry.error) continue
       const staleNote = entry.sessions.length > 0 ? '（展示上次缓存）' : ''
       warnings.push(`远端主机「${host.name}」同步失败：${entry.error || '未知错误'}${staleNote}`)
     }
@@ -709,9 +780,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function hostOptionsFor(selectedHosts: BoardHost[]): HostOption[] {
+    const now = Date.now()
     return selectedHosts.map((host) => {
       const entry = hostCache.get(host.key)
-      return toHostOption(host, entry ? entry.error : null)
+      const syncing = syncingHosts.has(host.key)
+      const stale = Boolean(
+        entry &&
+          entry.sessions.length > 0 &&
+          (syncing ||
+            !entry.ok ||
+            (host.kind === 'remote' && now - (entry.fetchedAt ?? 0) >= timing.remoteHostTtlMs))
+      )
+      return toHostOption(host, entry ? entry.error : null, { syncing, stale })
     })
   }
 
@@ -801,21 +881,51 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function collectRunsData(
-    hosts: BoardHost[],
+    allHosts: BoardHost[],
+    refreshHosts: BoardHost[],
     limit: number,
-    force: boolean
+    force: boolean,
+    opts: {
+      includeHistory?: boolean
+      deadlineAt?: number
+      hostDeadlineMs?: number
+      signal?: AbortSignal
+      maxDetailedRuns?: number
+    } = {}
   ): Promise<CollectedRunsData | null> {
     if (!osaCli) return null
-    const collection = await collectRunsAcrossHosts(osaCli, hosts, { limit, force })
+    const collection =
+      refreshHosts.length > 0
+        ? await collectRunsAcrossHosts(osaCli, refreshHosts, {
+            limit,
+            force,
+            includeHistory: opts.includeHistory === true,
+            historyMaxAgeMs: timing.runHistoryMaxAgeMs,
+            inboxLimit: 100,
+            ...(opts.maxDetailedRuns !== undefined ? { maxDetailedRuns: opts.maxDetailedRuns } : {}),
+            cache: runCollectionCache,
+            ...(opts.deadlineAt !== undefined ? { deadlineAt: opts.deadlineAt } : {}),
+            hostDeadlineMs: opts.hostDeadlineMs ?? timing.remoteHostTimeoutMs,
+            ...(opts.signal ? { signal: opts.signal } : {})
+          })
+        : { hosts: [] as HostRunCollection[], warnings: [] as string[] }
+    const attemptAt = Date.now()
     const nextMap = new Map(hostRunCollections)
     let successCount = 0
+    const suppressedHosts: BoardHost[] = []
     for (const outcome of collection.hosts) {
+      auxHostAttemptAt.set(outcome.host.key, attemptAt)
       if (outcome.ok) {
         nextMap.set(outcome.host.key, outcome)
         successCount += 1
+      } else {
+        const prev = hostRunCollections.get(outcome.host.key)
+        if (prev?.ok && attemptAt - (prev.fetchedAt ?? 0) < timing.runHostStaleWarnMs) {
+          suppressedHosts.push(outcome.host)
+        }
       }
     }
-    const active = hosts
+    const active = allHosts
       .map((host) => nextMap.get(host.key))
       .filter((value): value is HostRunCollection => Boolean(value))
     const runs = active.flatMap((item) => item.runs)
@@ -824,7 +934,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     const agents = active.flatMap((item) => item.agents)
     const more = active.some((item) => item.more)
     const now = Date.now()
-    const { descriptors, stats } = buildRunDescriptors(runs, workspaces, projects, now)
+    const { descriptors, stats } = buildRunDescriptors(runs, workspaces, projects, now, timing.runHistoryMaxAgeMs)
+    const warnings = collection.warnings.filter(
+      (warning) =>
+        !suppressedHosts.some((host) =>
+          host.key === LOCAL_HOST
+            ? warning.startsWith('本机')
+            : warning.startsWith(`主机「${host.name}」`) || warning.startsWith(`${host.name}：`)
+        )
+    )
     return {
       snapshot: {
         runs,
@@ -833,14 +951,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         agents,
         stats,
         more,
-        warnings: collection.warnings,
+        warnings,
         refreshedAt: now
       },
       descriptors,
       stats,
       successCount,
       hostCollections: nextMap,
-      warnings: collection.warnings,
+      warnings,
       more
     }
   }
@@ -942,69 +1060,128 @@ export default function activate(orca: OrcaWorkerApi): void {
       .catch(() => undefined)
   }
 
-  async function refreshAuxData(opts: {
-    hosts: BoardHost[]
-    settings: FullSettings
-    forceRuns?: boolean
-    limit?: number
-  }): Promise<BoardSnapshot | null> {
-    if (!osaCli && !botClient) return null
-    const now = Date.now()
-    const hosts = opts.hosts.length ? opts.hosts : [LOCAL_HOST_INFO]
-    const runsPromise: Promise<CollectedRunsData | { error: string } | null> = osaCli
-      ? collectRunsData(hosts, opts.limit ?? DEFAULT_RUN_LIMIT, opts.forceRuns === true).catch((err) => ({
-          error: errorMessage(err, 'Run / 工单读取失败')
-        }))
-      : Promise.resolve(null)
-    const botPromise: Promise<BotNeedsYouCollection | null> =
-      botClient && opts.settings.includeBots
-        ? botClient
-            .listNeedsYou({
-              includeBots: true,
-              includeRemote: opts.settings.includeRemoteHosts,
-              force: opts.forceRuns === true
-            })
-            .catch((err) => ({
-              bots: [],
-              items: [],
-              warnings: [`Bot Needs you 读取失败：${errorMessage(err, '未知错误')}`],
-              unreachable: [],
-              listFailed: true
-            }))
-        : Promise.resolve(null)
-    const [runsData, botCollection] = await Promise.all([runsPromise, botPromise])
-    let botFresh: BotNeedsYouItem[] = []
-    const snapshot = await serial(async () => {
-      await ensureRunStateLoaded()
-      if (runsData && 'snapshot' in runsData) {
-        await applyRunsData(runsData, now)
-      } else if (runsData && 'error' in runsData) {
-        runWarnings = [`Run / 工单读取失败：${runsData.error}`]
-      }
-      if (botCollection) {
-        botFresh = await applyBotCollection(botCollection, now)
-      } else if (botClient && !opts.settings.includeBots) {
-        botItemsByBot = new Map()
-        botItems = []
-        botWarnings = []
-      }
-      return buildSnapshot(await loadStore(), opts.settings)
-    })
-    if (!disposed) {
-      await emitSnapshot(snapshot, true)
-      if (opts.settings.notifyOnReviewReady && botFresh.length > 0) notifyBotNeedsYou(botFresh)
-    }
-    return snapshot
+  function allBoardHosts(settings: FullSettings): BoardHost[] {
+    return selectHosts(discoveredHosts.length ? discoveredHosts : [LOCAL_HOST_INFO], settings.includeRemoteHosts)
   }
 
-  function startAuxRefresh(opts: {
-    hosts: BoardHost[]
-    settings: FullSettings
-    forceRuns?: boolean
-    limit?: number
-  }): Promise<BoardSnapshot | null> {
+  function pickAuxHosts(allHosts: BoardHost[], force: boolean, includeHistory: boolean): BoardHost[] {
+    if (force || includeHistory) return allHosts
+    const now = Date.now()
+    const local = allHosts.filter((host) => host.kind === 'local')
+    const dueRemotes = allHosts
+      .filter((host) => host.kind === 'remote')
+      .filter((host) => {
+        const last = auxHostAttemptAt.get(host.key) ?? 0
+        return !hostRunCollections.has(host.key) || now - last >= timing.runHostTtlMs
+      })
+      .sort((left, right) => (auxHostAttemptAt.get(left.key) ?? 0) - (auxHostAttemptAt.get(right.key) ?? 0))
+    const batch = Math.max(0, Math.trunc(timing.auxRemoteHostsPerRefresh))
+    return [...local, ...dueRemotes.slice(0, batch)]
+  }
+
+  function remoteHostsForRefresh(selectedHosts: BoardHost[], force: boolean): BoardHost[] {
+    const now = Date.now()
+    const candidates = selectedHosts.filter((host) => {
+      if (host.kind !== 'remote') return false
+      const cached = hostCache.get(host.key)
+      if (!cached) return true
+      if (force) return now - (cached.attemptedAt ?? 0) >= timing.manualRemoteMinAgeMs
+      if (cached.ok) return now - (cached.fetchedAt ?? 0) >= timing.remoteHostTtlMs
+      if (now - (cached.attemptedAt ?? 0) < timing.remoteFailureBackoffMs) return false
+      return true
+    })
+    if (force) return candidates
+    return candidates
+      .sort(
+        (left, right) =>
+          (hostCache.get(left.key)?.attemptedAt ?? 0) - (hostCache.get(right.key)?.attemptedAt ?? 0)
+      )
+      .slice(0, Math.max(0, Math.trunc(timing.remoteHostsPerRefresh)))
+  }
+
+  async function refreshAuxData(opts: AuxRefreshOptions): Promise<BoardSnapshot | null> {
+    if (!osaCli && !botClient) return null
+    const now = Date.now()
+    const deadlineAt = now + timing.auxBudgetMs
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), timing.auxBudgetMs)
+    const allHosts = opts.hosts.length ? opts.hosts : [LOCAL_HOST_INFO]
+    const refreshHosts = opts.hostsForCollection ?? allHosts
+    const limit = opts.limit ?? (opts.includeHistory ? HISTORY_RUN_LIMIT : DEFAULT_RUN_LIMIT)
+    try {
+      const runsPromise: Promise<CollectedRunsData | { error: string } | null> = osaCli
+        ? collectRunsData(allHosts, refreshHosts, limit, opts.forceRuns === true, {
+            includeHistory: opts.includeHistory === true,
+            deadlineAt,
+            hostDeadlineMs: timing.auxBudgetMs,
+            signal: abort.signal,
+            ...(opts.maxDetailedRuns !== undefined ? { maxDetailedRuns: opts.maxDetailedRuns } : {})
+          }).catch((err) => ({ error: errorMessage(err, 'Run / 工单读取失败') }))
+        : Promise.resolve(null)
+      const botPromise: Promise<BotNeedsYouCollection | null> =
+        botClient && opts.settings.includeBots
+          ? botClient
+              .listNeedsYou({
+                includeBots: true,
+                includeRemote: opts.settings.includeRemoteHosts,
+                force: opts.forceRuns === true,
+                deadlineAt
+              })
+              .catch((err) => ({
+                bots: [],
+                items: [],
+                warnings: [`Bot Needs you 读取失败：${errorMessage(err, '未知错误')}`],
+                unreachable: [],
+                listFailed: true
+              }))
+          : Promise.resolve(null)
+      const [runsData, botCollection] = await Promise.all([runsPromise, botPromise])
+      let runsUpdated = false
+      let botFresh: BotNeedsYouItem[] = []
+      const snapshot = await serial(async () => {
+        await ensureRunStateLoaded()
+        if (runsData && 'snapshot' in runsData) {
+          await applyRunsData(runsData, now)
+          runsUpdated = runsData.successCount > 0
+        } else if (runsData && 'error' in runsData) {
+          runWarnings = [`Run / 工单读取失败：${runsData.error}`]
+        }
+        if (botCollection) {
+          botFresh = await applyBotCollection(botCollection, now)
+        } else if (botClient && !opts.settings.includeBots) {
+          botItemsByBot = new Map()
+          botItems = []
+          botWarnings = []
+        }
+        return buildSnapshot(await loadStore(), opts.settings)
+      })
+      if (!disposed) {
+        await emitSnapshot(snapshot, true)
+        if (runsUpdated) {
+          try {
+            orca.panels.post('runs.changed', latestRunCache)
+          } catch {
+            // Panel delivery is best effort.
+          }
+        }
+        if (opts.settings.notifyOnReviewReady && botFresh.length > 0) notifyBotNeedsYou(botFresh)
+      }
+      if (opts.includeHistory) lastHistoryRefreshAt = Date.now()
+      return snapshot
+    } finally {
+      clearTimeout(timer)
+      abort.abort()
+    }
+  }
+
+  function startAuxRefresh(opts: AuxRefreshOptions): Promise<BoardSnapshot | null> {
     if (disposed) return Promise.resolve(null)
-    if (auxRefreshInFlight) return auxRefreshInFlight
+    if (auxRefreshInFlight) {
+      if (!opts.forceRuns && !opts.includeHistory) return auxRefreshInFlight
+      const current = auxRefreshInFlight
+      return current.then(() => startAuxRefresh(opts))
+    }
+    lastAuxRefreshAt = Date.now()
     let run: Promise<BoardSnapshot | null>
     run = refreshAuxData(opts)
       .catch((err: unknown) => {
@@ -1013,9 +1190,42 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       .finally(() => {
         if (auxRefreshInFlight === run) auxRefreshInFlight = null
+        if (refreshPending && !disposed && !refreshInFlight) {
+          refreshPending = false
+          eventRefreshTick()
+        }
       })
     auxRefreshInFlight = run
     return run
+  }
+
+  function scheduleBackgroundAux(delayMs: number): void {
+    if (disposed || (!osaCli && !botClient) || auxRefreshTimer) return
+    auxRefreshTimer = setTimeout(() => {
+      auxRefreshTimer = null
+      if (disposed) return
+      if (refreshInFlight || auxRefreshInFlight) {
+        scheduleBackgroundAux(1_000)
+        return
+      }
+      const settings = currentSettings
+      const allHosts = allBoardHosts(settings)
+      if (allHosts.length === 0) return
+      void startAuxRefresh({
+        hosts: allHosts,
+        hostsForCollection: pickAuxHosts(allHosts, false, false),
+        settings,
+        forceRuns: false,
+        includeHistory: false,
+        background: true
+      })
+    }, Math.max(0, delayMs))
+  }
+
+  function maybeScheduleBackgroundAux(delayMs = 300): void {
+    if (disposed || (!osaCli && !botClient)) return
+    if (Date.now() - lastAuxRefreshAt < timing.auxRefreshIntervalMs) return
+    scheduleBackgroundAux(delayMs)
   }
 
   async function runRefresh(opts: { forceRemote?: boolean } = {}): Promise<BoardSnapshot | null> {
@@ -1048,14 +1258,18 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       })()
 
-      const localPromise = cli.listLocalSessions(readOptions).then(
-        (sessions) => ({ ok: true as const, sessions }),
-        (err: unknown) => ({ ok: false as const, error: errorMessage(err, '读取 Orca 会话列表失败') })
-      )
+      const localDeadlineAt = Math.min(deadlineAt, startedAt + timing.localHostTimeoutMs)
+      const localTimeoutError = budgetTimeoutMessage(Math.max(1, localDeadlineAt - startedAt))
+      const localPromise = cli
+        .listLocalSessions({ ...readOptions, deadlineAt: localDeadlineAt })
+        .then(
+          (sessions) => ({ ok: true as const, sessions }),
+          (err: unknown) => ({ ok: false as const, error: errorMessage(err, '读取 Orca 会话列表失败') })
+        )
       const localOutcome = await raceDeadline(
         localPromise,
-        deadlineAt,
-        () => ({ ok: false as const, error: timeoutError }),
+        localDeadlineAt,
+        () => ({ ok: false as const, error: localTimeoutError }),
         abort.signal
       )
       if (disposed) return null
@@ -1064,8 +1278,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         lastError = localOutcome.error || '读取 Orca 会话列表失败'
         orca.log(`listLocalSessions failed: ${lastError}`)
         if (osaCli || botClient) {
+          const auxHosts = selectHosts(discoveredHosts, fullSettings.includeRemoteHosts)
           void startAuxRefresh({
-            hosts: selectHosts(discoveredHosts, fullSettings.includeRemoteHosts),
+            hosts: auxHosts,
+            hostsForCollection: pickAuxHosts(auxHosts, opts.forceRemote === true, false),
             settings: fullSettings,
             forceRuns: opts.forceRemote === true
           })
@@ -1123,66 +1339,49 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (disposed) return snapshot
       }
 
-      const auxPromise =
-        osaCli || botClient
-          ? raceDeadline(
-              startAuxRefresh({
-                hosts: selectedHosts,
-                settings: fullSettings,
-                forceRuns: opts.forceRemote === true
-              }),
-              deadlineAt,
-              () => null,
-              abort.signal
-            )
-          : Promise.resolve(null)
-
-      const remoteRequestStartedAt = Date.now()
-      const remoteReads: Promise<void>[] = []
-      for (const host of selectedHosts) {
-        if (host.kind !== 'remote') continue
-        const cached = hostCache.get(host.key)
-        const ttl = opts.forceRemote ? timing.manualRemoteMinAgeMs : timing.remoteHostTtlMs
-        const cachedFresh = Boolean(cached?.ok) && remoteRequestStartedAt - (cached?.fetchedAt ?? 0) < ttl
-        const backingOff =
-          Boolean(cached) &&
-          !cached?.ok &&
-          !opts.forceRemote &&
-          remoteRequestStartedAt - (cached?.attemptedAt ?? 0) < timing.remoteFailureBackoffMs
-        if (cachedFresh || backingOff) continue
-
-        const readRevision = hostRevisions.get(host.key) ?? 0
-        remoteReads.push(
-          (async () => {
+      const remoteHosts = remoteHostsForRefresh(selectedHosts, opts.forceRemote === true)
+      const batchSize = opts.forceRemote ? 2 : 1
+      for (let index = 0; index < remoteHosts.length; index += batchSize) {
+        const batch = remoteHosts.slice(index, index + batchSize)
+        const results = await Promise.all(
+          batch.map(async (host): Promise<BoardSnapshot | null> => {
+            const readRevision = hostRevisions.get(host.key) ?? 0
+            const hostDeadlineAt = Math.min(deadlineAt, Date.now() + timing.remoteHostTimeoutMs)
+            const hostTimeoutError = budgetTimeoutMessage(Math.max(1, hostDeadlineAt - startedAt))
+            syncingHosts.add(host.key)
             let outcome: HostReadOutcome
-            if (Date.now() >= deadlineAt) {
-              outcome = { host, ok: false, sessions: [], error: timeoutError }
-            } else {
-              const rawPromise = cli
-                .listRemoteSessions(host, {
-                  includeBots: fullSettings.includeBots,
-                  deadlineAt,
-                  signal: abort.signal
-                })
-                .then(
-                  (res): HostReadOutcome => res,
-                  (err: unknown): HostReadOutcome => ({
-                    host,
-                    ok: false,
-                    sessions: [],
-                    error: errorMessage(err, '读取远端会话失败')
+            try {
+              if (Date.now() >= hostDeadlineAt) {
+                outcome = { host, ok: false, sessions: [], error: hostTimeoutError }
+              } else {
+                const rawPromise = cli
+                  .listRemoteSessions(host, {
+                    includeBots: fullSettings.includeBots,
+                    deadlineAt: hostDeadlineAt,
+                    signal: abort.signal
                   })
+                  .then(
+                    (res): HostReadOutcome => res,
+                    (err: unknown): HostReadOutcome => ({
+                      host,
+                      ok: false,
+                      sessions: [],
+                      error: errorMessage(err, '读取远端会话失败')
+                    })
+                  )
+                outcome = await raceDeadline(
+                  rawPromise,
+                  hostDeadlineAt,
+                  () => ({ host, ok: false, sessions: [], error: hostTimeoutError }),
+                  abort.signal
                 )
-              outcome = await raceDeadline(
-                rawPromise,
-                deadlineAt,
-                () => ({ host, ok: false, sessions: [], error: timeoutError }),
-                abort.signal
-              )
+              }
+            } finally {
+              syncingHosts.delete(host.key)
             }
-            if (disposed) return
+            if (disposed) return null
             // A local action (e.g. quick reply) landed after this host read began; keep the optimistic state.
-            if ((hostRevisions.get(host.key) ?? 0) !== readRevision) return
+            if ((hostRevisions.get(host.key) ?? 0) !== readRevision) return null
             const finishedAt = Date.now()
             const prev = hostCache.get(host.key)
             if (outcome.ok) {
@@ -1191,28 +1390,50 @@ export default function activate(orca: OrcaWorkerApi): void {
                 ok: true,
                 error: null,
                 fetchedAt: finishedAt,
-                attemptedAt: finishedAt
+                attemptedAt: finishedAt,
+                syncing: false,
+                lastError: null
               })
             } else {
+              const error = outcome.error || '读取远端会话失败'
+              const cachedSessions = prev?.sessions ?? []
+              const hasUsableCache = cachedSessions.length > 0 || (prev?.fetchedAt ?? 0) > 0
+              const staleAge = finishedAt - (prev?.fetchedAt ?? 0)
+              const suppress = hasUsableCache && staleAge < timing.remoteStaleWarnMs && isTimeoutOrBudgetError(error)
               hostCache.set(host.key, {
-                sessions: prev?.sessions ?? [],
+                sessions: cachedSessions,
                 ok: false,
-                error: outcome.error || '读取远端会话失败',
+                error: suppress ? null : error,
                 fetchedAt: prev?.fetchedAt ?? 0,
-                attemptedAt: finishedAt
+                attemptedAt: finishedAt,
+                syncing: false,
+                lastError: error
               })
             }
-            snapshot = await commitState({
+            return commitState({
               push: true,
               selectedHosts,
               discoveryNotes: discoveryWarnings
             })
-          })()
+          })
         )
+        const latest = results.filter((value): value is BoardSnapshot => value !== null).pop()
+        if (latest) snapshot = latest
       }
-      await Promise.all(remoteReads)
-      const auxSnap = await auxPromise
-      if (auxSnap) snapshot = auxSnap
+      if (opts.forceRemote && (osaCli || botClient)) {
+        const auxSnap = await waitForRefresh(
+          startAuxRefresh({
+            hosts: selectedHosts,
+            hostsForCollection: selectedHosts,
+            settings: fullSettings,
+            forceRuns: true
+          }),
+          timing.boardGetWaitMs
+        )
+        if (auxSnap) snapshot = auxSnap
+      } else if (osaCli || botClient) {
+        maybeScheduleBackgroundAux(300)
+      }
       if (disposed) return snapshot
       return await serial(async () => buildSnapshot(await loadStore(), fullSettings))
     } finally {
@@ -1247,7 +1468,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function eventRefreshTick(): void {
     if (disposed) return
-    if (refreshInFlight) {
+    if (refreshInFlight || auxRefreshInFlight) {
       refreshPending = true
       return
     }
@@ -1261,6 +1482,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   function startRefresh(opts: { forceRemote?: boolean } = {}): Promise<BoardSnapshot | null> {
     if (disposed) return Promise.resolve(null)
     if (refreshInFlight) return refreshInFlight
+    if (!opts.forceRemote && auxRefreshInFlight) {
+      refreshPending = true
+      return Promise.resolve(null)
+    }
     lastRefreshStartedAt = Date.now()
     let run: Promise<BoardSnapshot | null>
     run = runRefresh(opts)
@@ -1323,11 +1548,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     try {
-      const hosts = selectHosts(
-        discoveredHosts.length ? discoveredHosts : [LOCAL_HOST_INFO],
-        settings.includeRemoteHosts
-      )
-      const data = await collectRunsData(hosts, SCAN_RUN_LIMIT, force)
+      const hosts = allBoardHosts(settings)
+      const data = await collectRunsData(hosts, hosts, SCAN_RUN_LIMIT, force, {
+        includeHistory: false,
+        deadlineAt: Date.now() + timing.scanBudgetMs,
+        hostDeadlineMs: timing.scanBudgetMs,
+        maxDetailedRuns: 20
+      })
       if (!data) {
         return {
           ok: false,
@@ -1353,7 +1580,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       warnings.push(...data.warnings)
       if (!ok) warnings.push('所有主机的 Run / 工单读取均失败')
       const scanSnapshot = ok ? data.snapshot : latestRunSnapshot
-      const items = scanSnapshot.runs.length ? buildScanItems(scanSnapshot, now, runStore.records) : []
+      const items = scanSnapshot.runs.length
+        ? buildScanItems(scanSnapshot, now, runStore.records, timing.runHistoryMaxAgeMs)
+        : []
       const summary = summarizeScanItems(items)
       const dispatch = await dispatchScanNotifications({
         summary,
@@ -1764,14 +1993,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     const settings = await readSettings()
     const query = (input?.query || '').trim()
     const force = input?.force === true
-    if ((osaCli || botClient) && (force || latestRunCache.refreshedAt === 0)) {
+    const includeHistory = input?.includeHistory === true || settings.showCompleted
+    const allHosts = allBoardHosts(settings)
+    const needInitial = latestRunCache.refreshedAt === 0
+    const needHistory =
+      includeHistory && (force || lastHistoryRefreshAt === 0 || Date.now() - lastHistoryRefreshAt > timing.runHostTtlMs)
+    if ((osaCli || botClient) && (force || needInitial || needHistory)) {
+      const hostsForCollection = force || includeHistory ? allHosts : pickAuxHosts(allHosts, false, false)
       await startAuxRefresh({
-        hosts: selectHosts(
-          discoveredHosts.length ? discoveredHosts : [LOCAL_HOST_INFO],
-          settings.includeRemoteHosts
-        ),
+        hosts: allHosts,
+        hostsForCollection,
         settings,
         forceRuns: force,
+        includeHistory,
+        ...(includeHistory ? { maxDetailedRuns: 20 } : {}),
         ...(typeof input?.limit === 'number' ? { limit: input.limit } : {})
       })
     }
@@ -2139,7 +2374,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   if (timing.initialRefresh) {
     startRefresh({})
     pollTimer = setInterval(() => {
-      if (disposed || refreshInFlight) return
+      if (disposed || refreshInFlight || auxRefreshInFlight) return
       startRefresh({})
     }, timing.pollIntervalMs)
   }
@@ -2170,6 +2405,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (pollTimer) {
       clearInterval(pollTimer)
       pollTimer = null
+    }
+    if (auxRefreshTimer) {
+      clearTimeout(auxRefreshTimer)
+      auxRefreshTimer = null
     }
     if (scanTimer) {
       clearInterval(scanTimer)

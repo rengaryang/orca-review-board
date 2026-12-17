@@ -292,6 +292,61 @@ describe('Bot Needs you CLI client', () => {
     await client.listNeedsYou({ force: true })
     assert.equal(calls, afterFirst + 2)
   })
+
+  test('caches Needs you per bot so only new or stale bots are probed', async () => {
+    let now = 1_000
+    let bots = ['a', 'b']
+    const itemCalls: string[] = []
+    const timeouts: (number | undefined)[] = []
+    const client = new BotNeedsYouClient({
+      now: () => now,
+      cacheTtlMs: 60_000,
+      botListTtlMs: 0,
+      run: async (args, timeoutMs) => {
+        timeouts.push(timeoutMs)
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return {
+            ok: true,
+            result: { bots: bots.map((name) => ({ name, agent: 'codex' })) }
+          }
+        }
+        const bot = argValue(args, '--bot') || ''
+        itemCalls.push(bot)
+        return { ok: true, result: { items: [rawItem({ number: bot.charCodeAt(0) })] } }
+      }
+    })
+    await client.listNeedsYou({ deadlineAt: now + 5_000 })
+    assert.deepEqual(itemCalls, ['a', 'b'])
+    assert.ok(timeouts.every((timeout) => typeof timeout === 'number' && timeout <= 5_000))
+
+    now += 10_000
+    await client.listNeedsYou()
+    assert.deepEqual(itemCalls, ['a', 'b'], 'fresh bot caches skip item-list probes')
+
+    bots = ['a', 'b', 'c']
+    now += 10_000
+    await client.listNeedsYou()
+    assert.deepEqual(itemCalls, ['a', 'b', 'c'], 'only the newly discovered bot is probed')
+
+    now += 61_000
+    await client.listNeedsYou()
+    assert.deepEqual(itemCalls, ['a', 'b', 'c', 'a', 'b', 'c'], 'stale bot entries refresh')
+  })
+
+  test('skips CLI work when its deadline is already spent', async () => {
+    let calls = 0
+    const client = new BotNeedsYouClient({
+      now: () => 1_000,
+      run: async () => {
+        calls += 1
+        return { ok: true, result: { bots: [] } }
+      }
+    })
+    const result = await client.listNeedsYou({ deadlineAt: 999 })
+    assert.equal(calls, 0)
+    assert.equal(result.listFailed, true)
+    assert.ok(result.warnings.some((warning) => warning.includes('预算已用尽')))
+  })
 })
 
 describe('Bot Needs you merge and notification dedupe', () => {
