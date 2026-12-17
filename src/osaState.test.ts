@@ -27,6 +27,7 @@ import {
   normalizeRunStore,
   reconcileRunCards,
   reopenRunCard,
+  runMessageCardId,
   runRowMatches,
   runTaskCardId,
   summarizeScanItems
@@ -1042,5 +1043,50 @@ describe('Run board queries, grouping and cache helpers', () => {
     assert.equal(items.some((item) => item.taskId === 't_old_blocked'), false)
     assert.equal(items.some((item) => item.taskId === 't_old_failed'), false)
     assert.equal(items.some((item) => item.taskId === 't_new_blocked'), true)
+  })
+
+  test('local confirmation/dismissal state moves rows out of attention and supports attention/active filters', () => {
+    const snapshot = buildSnapshot()
+    const blockedId = runTaskCardId('local', 'run_1', 't_blocked')
+    const doneId = runTaskCardId('local', 'run_1', 't_done')
+    const messageId = runMessageCardId('local', 'run_2', 'msg_x')
+
+    const confirmedRows = buildRunRows(
+      { ...snapshot, confirmedIds: [blockedId, messageId] },
+      NOW
+    )
+    const blocked = confirmedRows.find((row) => row.id === blockedId)!
+    const done = confirmedRows.find((row) => row.id === doneId)!
+    const working = confirmedRows.find((row) => row.taskId === 't_work')!
+    const msgRow = confirmedRows.find((row) => row.id === messageId)!
+    assert.equal(blocked.section, 'history')
+    assert.equal(blocked.confirmed, true)
+    assert.equal(msgRow.section, 'history')
+    assert.equal(msgRow.confirmed, true)
+    assert.equal(confirmedRows.some((row) => row.section === 'attention'), false)
+
+    assert.equal(runRowMatches(blocked, { status: 'attention' }), false)
+    assert.equal(runRowMatches(blocked, { status: 'active' }), false)
+    assert.equal(runRowMatches(working, { status: 'active' }), true)
+    assert.equal(runRowMatches(working, { status: 'attention' }), false)
+    assert.equal(runRowMatches(done, { status: 'completed', includeHistory: true }), true)
+    assert.equal(runRowMatches(done, { status: 'completed', includeHistory: false }), false)
+
+    const activeRows = buildRunRows(snapshot, NOW).filter((row) =>
+      runRowMatches(row, { status: 'active' })
+    )
+    assert.equal(activeRows.some((row) => row.taskId === 't_work'), true)
+    assert.equal(activeRows.some((row) => row.taskId === 't_blocked'), false)
+
+    const attentionRows = buildRunRows(snapshot, NOW).filter((row) =>
+      runRowMatches(row, { status: 'attention' })
+    )
+    assert.equal(attentionRows.some((row) => row.taskId === 't_blocked'), true)
+    assert.equal(attentionRows.some((row) => row.messageId === 'msg_x'), true)
+    assert.equal(attentionRows.some((row) => row.taskId === 't_work'), false)
+
+    const dismissedRows = buildRunRows({ ...snapshot, dismissedIds: [doneId] }, NOW)
+    assert.equal(dismissedRows.some((row) => row.id === doneId), false)
+    assert.equal(dismissedRows.some((row) => row.taskId === 't_blocked'), true)
   })
 })
