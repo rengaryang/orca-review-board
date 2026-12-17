@@ -207,7 +207,7 @@ test('no-router run renders a visible Run row, keeps top badges consistent, and 
         id: 't_open',
         runId: 'run_no_router',
         title: '未完成任务',
-        status: 'dispatched',
+        status: 'pending',
         spec: '等待执行',
         result: '',
         updatedAt: recentIso,
@@ -224,7 +224,7 @@ test('no-router run renders a visible Run row, keeps top badges consistent, and 
         subject: '待回复问题',
         body: '是否继续执行？',
         unread: true,
-        replied: false,
+        replied: true,
         createdAt: recentIso
       }
     ],
@@ -305,6 +305,7 @@ test('no-router run renders a visible Run row, keeps top badges consistent, and 
   })
 
   panel = await mount(panelModule, { host })
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /待审 1/ })))
   assert.ok(panel.find({ role: 'button', text: /待审 1/ }))
   assert.ok(panel.find({ role: 'button', text: /Run 待处理 1/ }))
   assert.ok(panel.find({ text: /0 条 · Run \/ 工单另 1 项/ }))
@@ -372,15 +373,16 @@ test('top badges act as clickable views and auto-expand Run/工单 with urgent o
     }
   })
   panel = await mount(panelModule, { host })
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /待审 4/ })))
 
-  assert.ok(panel.find({ role: 'button', text: /待审 3/ }))
+  assert.ok(panel.find({ role: 'button', text: /待审 4/ }))
   assert.ok(panel.find({ role: 'button', text: /紧急 2/ }))
-  assert.ok(panel.find({ role: 'button', text: /Run 待处理 1/ }))
+  assert.ok(panel.find({ role: 'button', text: /Run 待处理 2/ }))
   assert.ok(panel.find({ role: 'button', text: /进行中 1/ }))
   assert.ok(panel.find({ role: 'button', text: '清理' }))
 
   // 待审 focuses the review queue and hides the working section.
-  await panel.press({ role: 'button', text: /待审 3/ })
+  await panel.press({ role: 'button', text: /待审 4/ })
   assert.ok(panel.find({ type: 'Heading', text: '待我审查' }))
   assert.equal(panel.find({ type: 'Heading', text: '进行中' }), null)
   assert.ok(panel.find({ role: 'button', text: '显示全部' }))
@@ -398,7 +400,7 @@ test('top badges act as clickable views and auto-expand Run/工单 with urgent o
   assert.ok(panel.find({ type: 'Heading', text: '待我审查' }))
 
   // Run 待处理 opens Run/工单 directly with history excluded.
-  await panel.press({ role: 'button', text: /Run 待处理 1/ })
+  await panel.press({ role: 'button', text: /Run 待处理 2/ })
   assert.ok(panel.find({ type: 'Text', text: /合并登录修复/ }))
   assert.equal(panel.find({ type: 'Text', text: /已完成工单/ }), null)
   assert.equal(panel.find({ type: 'Heading', text: '待我审查' }), null)
@@ -414,6 +416,308 @@ test('top badges act as clickable views and auto-expand Run/工单 with urgent o
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
+})
+
+test('workspace scope hides global urgent 20 and explains that other ranges still have urgent items', async () => {
+  const recent = new Date().toISOString()
+  const old = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString()
+  const lostAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
+  const mobileRun = scopedRun({
+    runId: 'run_mobile_hidden',
+    name: '移动端旧工单',
+    workspace: 'wt-mobile',
+    project: 'project_1',
+    updatedAt: lostAt,
+    tasks: [
+      scopedTask('run_mobile_hidden', 't_lost', '当前范围已失联', 'blocked', lostAt),
+      scopedTask('run_mobile_hidden', 't_old', '当前范围历史阻塞', 'blocked', old),
+      scopedTask('run_mobile_hidden', 't_confirmed', '当前范围已确认', 'blocked', recent)
+    ],
+    workers: [
+      scopedWorker('t_lost', 'ctx_t_lost', 'wt-mobile', {
+        state: 'stopped',
+        liveness: 'exited',
+        updatedAt: lostAt
+      })
+    ]
+  })
+  const otherRun = scopedRun({
+    runId: 'run_other',
+    name: '其他范围紧急 Run',
+    workspace: 'wt-other',
+    project: 'project_2',
+    updatedAt: recent,
+    tasks: Array.from({ length: 20 }, (_, index) =>
+      scopedTask('run_other', `t_other_${index}`, `其他范围紧急任务 ${index}`, 'blocked', recent)
+    ),
+    workers: [scopedWorker('t_other_0', 'ctx_t_other_0', 'wt-other', { liveness: 'live', state: 'in_progress' })]
+  })
+  const runSnap: RunBoardSnapshot = {
+    ...scopedRunSnapshot([mobileRun, otherRun]),
+    confirmedIds: [runTaskCardId('local', 'run_mobile_hidden', 't_confirmed')],
+    dismissedIds: [runTaskCardId('local', 'run_mobile_hidden', 't_dismissed')]
+  }
+  const snap = sampleSnapshot(false)
+  snap.cards = []
+  snap.counts = { review: 0, working: 0, done: 0 }
+  snap.workspaces = [
+    { name: 'orca-feishu-mobile-dashboard', repo: 'mobile-dashboard', reviewCount: 0, workingCount: 0 },
+    { name: 'other-workspace', repo: 'other', reviewCount: 0, workingCount: 0 }
+  ]
+  snap.hosts = [{ key: 'local', name: '本机', kind: 'local', reviewCount: 0, workingCount: 0, error: null }]
+  snap.runSummary = {
+    totalRuns: 2,
+    activeTasks: 0,
+    completedTasks: 0,
+    blockedTasks: 20,
+    failedTasks: 0,
+    overduePendingTasks: 0,
+    unansweredMessages: 0,
+    noRouterRuns: 0,
+    urgent: 20,
+    todo: 11,
+    truncated: false,
+    omittedRuns: 0,
+    omittedTasks: 0,
+    omittedMessages: 0,
+    omittedWorkspaces: 0,
+    warnings: []
+  }
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => runSnap,
+      'runs.doctor': () => sampleDoctorReport()
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /紧急 20/ })))
+  assert.ok(panel.find({ role: 'button', text: /待审 20/ }))
+  assert.ok(panel.find({ role: 'button', text: /Run 待处理 20/ }))
+  assert.ok(panel.find({ text: /待我审查 0 \+ Run \/ 工单 20/ }))
+
+  await panel.press({ role: 'button', text: /紧急 20/ })
+  assert.equal(panel.findAll({ text: /其他范围紧急任务 \d+/ }).length, 20)
+  assert.equal(panel.find({ text: /当前范围已失联/ }), null)
+  assert.equal(panel.find({ text: /当前范围历史阻塞/ }), null)
+  assert.equal(panel.find({ text: /当前范围已确认/ }), null)
+
+  await panel.select({ label: '筛选工作区' }, 'orca-feishu-mobile-dashboard')
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /紧急 0/ })))
+  assert.equal(panel.find({ role: 'button', text: /紧急 20/ }), null)
+  assert.ok(panel.find({ text: /当前范围没有紧急项/ }))
+  assert.ok(panel.find({ text: /其他范围还有 20 项紧急/ }))
+  assert.ok(panel.find({ role: 'button', text: /显示全部范围（20）/ }))
+  assert.equal(panel.valueOf({ label: 'Run 筛选工作区' }), 'orca-feishu-mobile-dashboard')
+  assert.equal(panel.findAll({ text: /其他范围紧急任务 \d+/ }).length, 0)
+
+  await panel.press({ role: 'button', text: /显示全部范围（20）/ })
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /紧急 20/ })))
+  assert.equal(panel.valueOf({ label: 'Run 筛选工作区' }), '__all__')
+  assert.equal(panel.findAll({ text: /其他范围紧急任务 \d+/ }).length, 20)
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('current-scope badges, Run header and quick views all match the exact visible rows', async () => {
+  const recent = new Date().toISOString()
+  const old = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString()
+  const lostAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
+  const baseMessage = sampleRun().messages[0]
+  const currentRun = scopedRun({
+    runId: 'run_current',
+    name: '当前工作区 Run',
+    workspace: 'wt-mobile',
+    project: 'project_1',
+    updatedAt: recent,
+    tasks: [
+      scopedTask('run_current', 't_blocked_1', '范围阻塞一', 'blocked', recent, {
+        dispatchId: 'ctx_t_blocked_1'
+      }),
+      scopedTask('run_current', 't_blocked_2', '范围阻塞二', 'blocked', recent),
+      scopedTask('run_current', 't_failed', '范围失败一', 'failed', recent),
+      scopedTask('run_current', 't_overdue', '范围到期一', 'pending', recent)
+    ],
+    messages: [
+      {
+        ...baseMessage,
+        id: 'msg_unanswered',
+        to: 'run:run_current',
+        subject: '范围待回复',
+        body: '需要回复',
+        taskId: 't_blocked_1',
+        dispatchId: 'ctx_t_blocked_1',
+        unread: true,
+        replied: false,
+        createdAt: recent
+      }
+    ],
+    workers: [
+      scopedWorker('t_blocked_1', 'ctx_t_blocked_1', 'wt-mobile', {
+        liveness: 'live',
+        state: 'in_progress'
+      })
+    ]
+  })
+  const hiddenRun = scopedRun({
+    runId: 'run_hidden',
+    name: '隐藏项 Run',
+    workspace: 'wt-mobile',
+    project: 'project_1',
+    updatedAt: lostAt,
+    tasks: [
+      scopedTask('run_hidden', 't_lost', '范围失联', 'blocked', lostAt),
+      scopedTask('run_hidden', 't_old', '范围历史', 'blocked', old),
+      scopedTask('run_hidden', 't_confirmed', '范围已确认', 'blocked', recent)
+    ],
+    workers: [
+      scopedWorker('t_lost', 'ctx_t_lost', 'wt-mobile', {
+        liveness: 'exited',
+        state: 'stopped',
+        updatedAt: lostAt
+      })
+    ]
+  })
+  const otherRun = scopedRun({
+    runId: 'run_other',
+    name: '其他工作区 Run',
+    workspace: 'wt-other',
+    project: 'project_2',
+    updatedAt: recent,
+    tasks: [scopedTask('run_other', 't_other', '其他范围阻塞', 'blocked', recent)],
+    workers: [scopedWorker('t_other', 'ctx_t_other', 'wt-other', { liveness: 'live', state: 'in_progress' })]
+  })
+  const remoteRun = scopedRun({
+    runId: 'run_remote',
+    name: '远端 Run',
+    host: 'cndev',
+    hostName: 'cndev',
+    workspace: 'wt-remote',
+    project: 'project_3',
+    updatedAt: recent,
+    tasks: [scopedTask('run_remote', 't_remote', '远端范围阻塞', 'blocked', recent)],
+    workers: [scopedWorker('t_remote', 'ctx_t_remote', 'wt-remote', { liveness: 'live', state: 'in_progress' })]
+  })
+  const runSnap: RunBoardSnapshot = {
+    ...scopedRunSnapshot([currentRun, hiddenRun, otherRun, remoteRun]),
+    confirmedIds: [runTaskCardId('local', 'run_hidden', 't_confirmed')]
+  }
+  const snap = sampleSnapshot(false)
+  const baseReview = snap.cards[0]
+  snap.cards = [
+    { ...baseReview, id: 'c-review', workspace: 'orca-feishu-mobile-dashboard', title: '范围待审对话' },
+    {
+      ...baseReview,
+      id: 'c-urgent',
+      workspace: 'orca-feishu-mobile-dashboard',
+      title: '范围拍板',
+      needsDecision: true
+    },
+    {
+      ...baseReview,
+      id: 'c-other',
+      workspace: 'other-workspace',
+      title: '其他范围拍板',
+      needsDecision: true
+    }
+  ]
+  snap.counts = { review: 3, working: 0, done: 0 }
+  snap.workspaces = [
+    { name: 'orca-feishu-mobile-dashboard', repo: 'mobile-dashboard', reviewCount: 2, workingCount: 0 },
+    { name: 'other-workspace', repo: 'other', reviewCount: 1, workingCount: 0 },
+    { name: 'remote-workspace', repo: 'remote', reviewCount: 0, workingCount: 0 }
+  ]
+  snap.hosts = [
+    { key: 'local', name: '本机', kind: 'local', reviewCount: 3, workingCount: 0, error: null },
+    { key: 'cndev', name: 'cndev', kind: 'remote', reviewCount: 0, workingCount: 0, error: null }
+  ]
+  snap.runSummary = {
+    totalRuns: 4,
+    activeTasks: 0,
+    completedTasks: 0,
+    blockedTasks: 3,
+    failedTasks: 1,
+    overduePendingTasks: 1,
+    unansweredMessages: 1,
+    noRouterRuns: 0,
+    urgent: 99,
+    todo: 99,
+    truncated: false,
+    omittedRuns: 0,
+    omittedTasks: 0,
+    omittedMessages: 0,
+    omittedWorkspaces: 0,
+    warnings: []
+  }
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => runSnap,
+      'runs.doctor': () => sampleDoctorReport()
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /待审 10/ })))
+  assert.ok(panel.find({ role: 'button', text: /紧急 8/ }))
+  assert.ok(panel.find({ role: 'button', text: /Run 待处理 7/ }))
+  await panel.select({ label: '筛选工作区' }, 'orca-feishu-mobile-dashboard')
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /待审 7/ })))
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /紧急 5/ })))
+  assert.ok(panel.find({ role: 'button', text: /Run 待处理 5/ }))
+  assert.ok(panel.find({ text: /待我审查 2 \+ Run \/ 工单 5/ }))
+  await openRunSection(panel)
+  assert.equal(panel.valueOf({ label: 'Run 筛选工作区' }), 'orca-feishu-mobile-dashboard')
+
+  await panel.select({ label: '筛选主机' }, 'cndev')
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /待审 1/ })))
+  assert.equal(panel.find({ role: 'button', text: /紧急 5/ }), null)
+  assert.ok(panel.find({ role: 'button', text: /紧急 1/ }))
+  assert.ok(panel.find({ role: 'button', text: /Run 待处理 1/ }))
+  assert.equal(panel.valueOf({ label: 'Run 筛选工作区' }), '__all__')
+  await panel.select({ label: '筛选主机' }, 'local')
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /待审 7/ })))
+  assert.ok(panel.find({ role: 'button', text: /紧急 5/ }))
+
+  await panel.press({ role: 'button', text: /紧急 5/ })
+  assert.ok(panel.find({ type: 'Heading', text: '紧急项' }))
+  assert.ok(panel.find({ role: 'button', text: '待处理 5' }))
+  assert.ok(panel.find({ role: 'button', text: '阻塞 2' }))
+  assert.ok(panel.find({ role: 'button', text: '失败 1' }))
+  assert.ok(panel.find({ role: 'button', text: '到期复查 1' }))
+  assert.ok(panel.find({ type: 'Text', text: /范围拍板/ }))
+  assert.equal(panel.findAll({ text: /范围(阻塞一|阻塞二|失败一|到期一)/ }).length, 4)
+  assert.equal(panel.find({ text: /范围待回复/ }), null)
+  assert.equal(panel.find({ text: /范围失联/ }), null)
+  assert.equal(panel.find({ text: /范围历史/ }), null)
+  assert.equal(panel.find({ text: /范围已确认/ }), null)
+  assert.equal(panel.find({ text: /其他范围阻塞/ }), null)
+  assert.equal(panel.find({ text: /远端范围阻塞/ }), null)
+
+  // A Run-local status filter must not blank the top urgent / pending quick views.
+  await panel.press({ role: 'button', text: '失败 1' })
+  assert.ok(panel.find({ text: /范围失败一/ }))
+  assert.equal(panel.find({ text: /范围阻塞一/ }), null)
+  await panel.press({ role: 'button', text: /Run 待处理 5/ })
+  await waitUntil(() => Boolean(panel!.find({ text: /范围待回复/ })))
+  assert.equal(panel.findAll({ text: /范围(阻塞一|阻塞二|失败一|到期一)/ }).length, 4)
+  assert.ok(panel.find({ role: 'button', text: '待处理 5' }))
+  assert.equal(panel.find({ text: /范围失联/ }), null)
+  assert.equal(panel.find({ text: /范围已确认/ }), null)
+
+  await panel.press({ role: 'button', text: /待审 7/ })
+  await waitUntil(() => Boolean(panel!.find({ type: 'Heading', text: '待我审查' })))
+  assert.ok(panel.find({ text: /范围待审对话/ }))
+  assert.ok(panel.find({ text: /范围拍板/ }))
+  assert.ok(panel.find({ text: /范围待回复/ }))
+  assert.equal(panel.findAll({ text: /范围(阻塞一|阻塞二|失败一|到期一)/ }).length, 4)
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
 })
 
 test('清理 button archives cleanable items and reports both cleaned and empty results', async () => {
@@ -445,13 +749,16 @@ test('清理 button archives cleanable items and reports both cleaned and empty 
     runSummary: { ...snap.runSummary!, urgent: 0, todo: 1, blockedTasks: 0 }
   }
   let cleanCalls = 0
+  let cleaned = false
   const host = mockHost({
     requests: {
       'board.get': () => snap,
-      'runs.list': () => sampleRunSnapshot(),
+      'runs.list': () =>
+        cleaned ? { ...sampleRunSnapshot(), runs: [] } : sampleRunSnapshot(),
       'runs.doctor': () => sampleDoctorReport(),
       'runs.clean': () => {
         cleanCalls += 1
+        cleaned = true
         if (cleanCalls === 1) {
           return { ok: true, cleaned: 2, message: '已清理 2 项', snapshot: afterClean }
         }
@@ -460,6 +767,7 @@ test('清理 button archives cleanable items and reports both cleaned and empty 
     }
   })
   panel = await mount(panelModule, { host })
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /待审 3/ })))
 
   await panel.press({ role: 'button', text: '清理' })
   assert.equal(cleanCalls, 1)
@@ -830,6 +1138,145 @@ function sampleBadgeRunSnapshot(): RunBoardSnapshot {
     more: false,
     warnings: [],
     refreshedAt: now
+  }
+}
+
+function scopedTask(
+  runId: string,
+  id: string,
+  title: string,
+  status: 'blocked' | 'failed' | 'pending' | 'dispatched' | 'completed',
+  updatedAt: string,
+  overrides: Partial<RunView['tasks'][number]> = {}
+): RunView['tasks'][number] {
+  return {
+    id,
+    runId,
+    title,
+    status,
+    spec: '',
+    result:
+      status === 'blocked'
+        ? '问题：需要确认？'
+        : status === 'failed'
+          ? '执行失败'
+          : status === 'pending'
+            ? '复查：2020-01-01'
+            : '',
+    resultTitle: '',
+    resultSource: '',
+    dependencies: [],
+    updatedAt,
+    dispatchId: `ctx_${id}`,
+    assignee: '',
+    ...(status === 'blocked' ? { blockedQuestion: '问题：需要确认？' } : {}),
+    ...(status === 'pending' ? { reviewDate: '2020-01-01' } : {}),
+    ...overrides
+  }
+}
+
+function scopedWorker(
+  taskId: string,
+  dispatchId: string,
+  workspace: string,
+  overrides: Partial<RunView['workers'][number]> = {}
+): RunView['workers'][number] {
+  return {
+    dispatchId,
+    taskId,
+    state: 'in_progress',
+    liveness: 'live',
+    activity: 'working',
+    agent: 'codex',
+    agentSource: '派发记录',
+    terminal: `term_${taskId}`,
+    terminalState: 'active',
+    workspace,
+    hostId: 'local',
+    updatedAt: '',
+    ...overrides
+  }
+}
+
+function scopedRun(input: {
+  runId: string
+  name?: string
+  host?: string
+  hostName?: string
+  workspace?: string
+  project?: string
+  handle?: string
+  updatedAt?: string
+  tasks: RunView['tasks']
+  messages?: RunView['messages']
+  workers?: RunView['workers']
+}): RunView {
+  const base = sampleRun()
+  const updatedAt = input.updatedAt ?? new Date().toISOString()
+  const project = input.project ?? 'project_1'
+  const handle = input.handle ?? `orca_session_id:router_${input.runId}`
+  return {
+    ...base,
+    runId: input.runId,
+    name: input.name ?? input.runId,
+    objective: input.name ?? input.runId,
+    project,
+    projectName:
+      project === 'project_2' ? 'Other' : project === 'project_3' ? 'Remote' : 'Mobile',
+    handle,
+    canReassess: handle !== '',
+    activeTaskCount: input.tasks.filter((task) =>
+      ['pending', 'ready', 'dispatched'].includes(task.status)
+    ).length,
+    tasks: input.tasks,
+    workers: input.workers ?? [],
+    messages: input.messages ?? [],
+    updatedAt,
+    host: input.host ?? 'local',
+    hostName: input.hostName ?? (input.host === 'cndev' ? 'cndev' : '本机')
+  }
+}
+
+function scopedRunSnapshot(runs: RunView[]): RunBoardSnapshot {
+  return {
+    ...emptyRunBoardSnapshot(Date.now()),
+    runs,
+    workspaces: [
+      {
+        id: 'wt-mobile',
+        name: 'orca-feishu-mobile-dashboard',
+        path: '/repo/mobile',
+        project: 'project_1',
+        projectName: 'Mobile',
+        host: 'local'
+      },
+      {
+        id: 'wt-other',
+        name: 'other-workspace',
+        path: '/repo/other',
+        project: 'project_2',
+        projectName: 'Other',
+        host: 'local'
+      },
+      {
+        id: 'wt-remote',
+        name: 'remote-workspace',
+        path: '/repo/remote',
+        project: 'project_3',
+        projectName: 'Remote',
+        host: 'cndev'
+      }
+    ],
+    projects: [
+      { id: 'project_1', name: 'Mobile', host: 'local' },
+      { id: 'project_2', name: 'Other', host: 'local' },
+      { id: 'project_3', name: 'Remote', host: 'cndev' }
+    ],
+    agents: [
+      { id: 'codex', name: 'Codex', host: 'local' },
+      { id: 'codex', name: 'Codex', host: 'cndev' }
+    ],
+    stats: { ...emptyRunBoardSnapshot(0).stats, totalRuns: runs.length }
   }
 }
 
@@ -1356,7 +1803,7 @@ test('Run / 工单 header badges filter rows, reflect selection, and restore all
   assert.equal(panel.find({ text: /已完成的任务/ }), null)
   assert.ok(panel.find({ text: /活动中的任务/ }))
 
-  await panel.press({ role: 'button', text: /紧急 2/ })
+  await panel.press({ role: 'button', text: /紧急 3/ })
   assert.ok(panel.find({ type: 'Heading', text: '紧急项' }))
   await panel.press({ role: 'button', text: '已完成 1' })
   assert.equal(panel.find({ type: 'Heading', text: '紧急项' }), null)

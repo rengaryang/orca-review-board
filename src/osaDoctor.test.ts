@@ -203,7 +203,7 @@ describe('Doctor report', () => {
     assert.equal(report.ok, false)
     assert.ok(report.errors.some((error) => error.includes('orca-plugin.json 缺失')))
     assert.ok(report.warnings.some((warning) => warning.includes('可选 host 能力：automation.list')))
-    assert.equal(report.manifest.version, '0.2.5')
+    assert.equal(report.manifest.version, '0.2.6')
     assert.equal(report.manifest.engines, '>=1.4.248')
   })
 })

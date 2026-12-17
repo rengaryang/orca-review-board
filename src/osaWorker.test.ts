@@ -491,7 +491,7 @@ test('Run/ticket cards integrate with three-state review, detail, actions, scan 
   const doctor = await worker.request('runs.doctor', { force: true })
   assert.equal(doctor.cliVersion, '1.4.312')
   assert.equal(doctor.runtimeVersion, '1.4.312')
-  assert.equal(doctor.manifest.version, '0.2.5')
+  assert.equal(doctor.manifest.version, '0.2.6')
   assert.equal(doctor.manifest.compatible, true)
   assert.equal(doctor.contractOk, true)
   assert.equal(doctor.storage.schemaVersion, 1)
@@ -1793,6 +1793,223 @@ test('worker drops historical Run cards from main counts and scan while recent b
     withHistory.runs.some((run) => run.tasks.some((task) => task.id === 'task_old')),
     true
   )
+  await worker.deactivate()
+})
+
+test('runSummary, status bar, scan and runs.list share one visible set across historical, lost and confirmed rows', async () => {
+  const DAY = 24 * 60 * 60 * 1000
+  const oldIso = new Date(Date.now() - 5 * DAY).toISOString()
+  const lostAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
+  const recentIso = new Date(Date.now() - 5 * 60 * 1000).toISOString()
+  const recentSql = recentIso.replace('T', ' ').slice(0, 19)
+  const oldSql = oldIso.replace('T', ' ').slice(0, 19)
+  const lostSql = lostAt.replace('T', ' ').slice(0, 19)
+  const hosts: Record<string, FakeHostRuns> = {
+    local: {
+      runs: [
+        {
+          id: 'run_active_mix',
+          objective: '混合可见项',
+          coordinator_handle: 'orca_session_id:router_mix',
+          updated_at: recentSql
+        },
+        {
+          id: 'run_old_history',
+          objective: '20 个历史旧任务',
+          coordinator_handle: 'orca_session_id:router_old_history',
+          updated_at: oldSql
+        },
+        {
+          id: 'run_lost_history',
+          objective: '失联任务',
+          coordinator_handle: 'orca_session_id:router_lost',
+          updated_at: lostSql
+        }
+      ],
+      tasks: {
+        run_active_mix: [
+          {
+            id: 'task_blocked',
+            run_id: 'run_active_mix',
+            task_title: '活跃阻塞',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：是否继续？"}',
+            dispatch_id: 'ctx_blocked',
+            updated_at: recentSql
+          },
+          {
+            id: 'task_failed',
+            run_id: 'run_active_mix',
+            task_title: '活跃失败',
+            status: 'failed',
+            deps: '[]',
+            result: 'boom',
+            dispatch_id: 'ctx_failed',
+            updated_at: recentSql
+          },
+          {
+            id: 'task_overdue',
+            run_id: 'run_active_mix',
+            task_title: '活跃到期',
+            status: 'pending',
+            deps: '[]',
+            result: '{"body":"复查：2020-01-01"}',
+            dispatch_id: 'ctx_overdue',
+            updated_at: recentSql
+          },
+          {
+            id: 'task_dispatched',
+            run_id: 'run_active_mix',
+            task_title: '执行中任务',
+            status: 'dispatched',
+            deps: '[]',
+            result: '正在执行',
+            dispatch_id: 'ctx_dispatched',
+            updated_at: recentSql
+          }
+        ],
+        run_old_history: Array.from({ length: 20 }, (_, index) => ({
+          id: `task_old_${index}`,
+          run_id: 'run_old_history',
+          task_title: `历史旧任务 ${index}`,
+          status: index % 2 === 0 ? 'blocked' : 'failed',
+          deps: '[]',
+          result: index % 2 === 0 ? '{"body":"问题：旧问题？"}' : 'old boom',
+          updated_at: oldSql
+        })),
+        run_lost_history: [
+          {
+            id: 'task_lost',
+            run_id: 'run_lost_history',
+            task_title: '已失联任务',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：失联？"}',
+            dispatch_id: 'ctx_lost',
+            updated_at: lostSql
+          }
+        ]
+      },
+      workers: {
+        run_active_mix: [
+          {
+            dispatchId: 'ctx_blocked',
+            taskId: 'task_blocked',
+            projection: {
+              outcome: 'in_progress',
+              liveness: { verdict: 'live' },
+              stage: { activity: 'working' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-1' }
+            }
+          }
+        ],
+        run_old_history: [],
+        run_lost_history: [
+          {
+            dispatchId: 'ctx_lost',
+            taskId: 'task_lost',
+            projection: {
+              outcome: 'stopped',
+              liveness: { verdict: 'exited' },
+              stage: { activity: '' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-1' }
+            },
+            agentTerminalHandle: 'structworker_lost',
+            terminalState: 'released'
+          }
+        ]
+      },
+      messages: [
+        {
+          id: 'msg_active',
+          run_id: 'run_active_mix',
+          from_handle: 'structworker_active',
+          to_handle: 'run:run_active_mix',
+          type: 'question',
+          subject: '待回复消息',
+          body: '需要回复吗？',
+          payload: JSON.stringify({ taskId: 'task_blocked', dispatchId: 'ctx_blocked' }),
+          read: 0,
+          delivered_at: recentSql,
+          created_at: recentSql
+        }
+      ],
+      worktrees: [{ id: 'wt-1', displayName: '前端改版', path: '/repo', projectId: 'project_1' }],
+      projects: [{ id: 'project_1', displayName: 'Acme' }]
+    }
+  }
+  const cli = makeMockCli({ sessions: [], discovery: { hosts: [LOCAL_HOST_INFO], warnings: [] } })
+  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const host = mockHost()
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.counts.review, 4, 'blocked + failed + overdue + unanswered')
+  assert.equal(snap.counts.working, 1, 'dispatched task')
+  assert.equal(snap.runSummary?.todo, snap.counts.review)
+  assert.equal(snap.runSummary?.urgent, 3, 'blocked + failed + overdue; no old/lost tasks')
+  assert.equal(snap.runSummary?.blockedTasks, 1)
+  assert.equal(snap.runSummary?.failedTasks, 1)
+  assert.equal(snap.runSummary?.overduePendingTasks, 1)
+  assert.equal(snap.runSummary?.unansweredMessages, 1)
+  assert.equal(snap.runSummary?.activeTasks, 1)
+  assert.equal(snap.cards.some((card) => card.taskId === 'task_lost'), false)
+  assert.equal(snap.cards.some((card) => card.taskId === 'task_old_0'), false)
+
+  const listed = await worker.request('runs.list', {})
+  const rows = buildRunRows(listed, Date.now())
+  const attentionRows = rows.filter((row) => row.section === 'attention')
+  const urgentRows = rows.filter((row) => row.section === 'attention' && ['blocked', 'failed', 'overdue-pending'].includes(row.ticketStatus))
+  assert.equal(attentionRows.length, snap.runSummary?.todo)
+  assert.equal(urgentRows.length, snap.runSummary?.urgent)
+  assert.equal(
+    rows.filter((row) => row.section === 'working').length,
+    snap.runSummary?.activeTasks
+  )
+  assert.equal(attentionRows.some((row) => row.taskId === 'task_lost'), false)
+  assert.equal(attentionRows.some((row) => row.taskId === 'task_old_0'), false)
+
+  const statusCalls = host.callsOf('statusBar.update')
+  const statusJson = JSON.stringify(statusCalls[statusCalls.length - 1])
+  assert.ok(statusJson.includes('待办 4'))
+  assert.ok(statusJson.includes('紧急 3'))
+
+  const scan = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan.summary.blocked, 1)
+  assert.equal(scan.summary.failed, 1)
+  assert.equal(scan.summary.overduePending, 1)
+  assert.equal(scan.summary.unanswered, 1)
+  assert.equal(scan.summary.total, 4)
+  assert.equal(scan.summary.items.some((item) => item.taskId === 'task_lost'), false)
+  assert.equal(scan.summary.items.some((item) => item.taskId === 'task_old_0'), false)
+
+  const blockedId = runTaskCardId('local', 'run_active_mix', 'task_blocked')
+  const confirmed = await worker.request('card.complete', { id: blockedId })
+  assert.equal(confirmed.ok, true)
+  assert.equal(confirmed.snapshot?.counts.review, 3)
+  assert.equal(confirmed.snapshot?.runSummary?.urgent, 2)
+  assert.equal(confirmed.snapshot?.runSummary?.blockedTasks, 0)
+  const afterConfirm = await worker.request('runs.list', {})
+  const afterRows = buildRunRows(afterConfirm, Date.now())
+  assert.equal(afterRows.filter((row) => row.section === 'attention').length, 3)
+  assert.equal(afterRows.some((row) => row.id === blockedId && row.section === 'attention'), false)
+  const statusCallsAfter = host.callsOf('statusBar.update')
+  const statusAfter = JSON.stringify(statusCallsAfter[statusCallsAfter.length - 1])
+  assert.ok(statusAfter.includes('待办 3'))
+  assert.ok(statusAfter.includes('紧急 2'))
+  const scanAfter = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scanAfter.summary.blocked, 0)
+  assert.equal(scanAfter.summary.failed, 1)
+  assert.equal(scanAfter.summary.overduePending, 1)
+  assert.equal(scanAfter.summary.unanswered, 1)
+  assert.equal(scanAfter.summary.total, 3)
+
+  assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
 
