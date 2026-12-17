@@ -28,11 +28,13 @@ import {
 } from 'orca'
 import type { BoardSnapshot, ReviewCard, WorkspaceScopeSetting } from './protocol'
 
+const ALL_HOSTS = '__all_hosts__'
 const ALL_WORKSPACES = '__all__'
 const FOCUSED_WORKSPACE = '__focused__'
 
 const board = atom<BoardSnapshot | null>(null)
 const loading = atom<boolean>(true)
+const hostFilter = atom<string>('hostFilter', ALL_HOSTS, { persist: 'plugin' })
 const workspaceFilter = atom<string>('workspaceFilter', ALL_WORKSPACES, { persist: 'plugin' })
 const lastSettingsScope = atom<WorkspaceScopeSetting | null>('lastSettingsScope', null, { persist: 'plugin' })
 const notice = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string } | null>(null)
@@ -256,14 +258,17 @@ function ReviewCardView({
         <Text weight="semibold" truncate>
           {card.title}
         </Text>
-        <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
-          {card.needsDecision ? '需你拍板' : '待审查'}
-        </Badge>
+        <Row gap="xs" align="center">
+          {card.isBotChat ? <Badge tone="neutral">Bot</Badge> : null}
+          <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
+            {card.needsDecision ? '需你拍板' : '待审查'}
+          </Badge>
+        </Row>
       </Row>
 
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
+          {card.hostName} / {card.workspace} / {agentLabel(card.agent)}
         </Text>
         {displayTime > 0 ? (
           <Text size="xs" muted>
@@ -382,11 +387,14 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
         <Text weight="medium" truncate>
           {card.title}
         </Text>
-        <Badge tone="accent">{statusLabel}</Badge>
+        <Row gap="xs" align="center">
+          {card.isBotChat ? <Badge tone="neutral">Bot</Badge> : null}
+          <Badge tone="accent">{statusLabel}</Badge>
+        </Row>
       </Row>
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
+          {card.hostName} / {card.workspace} / {agentLabel(card.agent)}
           {card.updatedAt > 0 ? ' / ' : ''}
           {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
         </Text>
@@ -401,6 +409,7 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
 export default function Panel() {
   const snap = read(board)
   const isLoading = read(loading)
+  const selectedHost = read(hostFilter)
   const selectedWs = read(workspaceFilter)
   const msg = read(notice)
 
@@ -418,12 +427,16 @@ export default function Panel() {
   const data: BoardSnapshot = snap ?? {
     cards: [],
     workspaces: [],
+    hosts: [],
+    warnings: [],
     focusedWorkspace: null,
     settings: {
       workspaceScope: 'all',
       showCompleted: false,
       showLastReply: true,
       notifyOnReviewReady: false,
+      includeRemoteHosts: true,
+      includeBots: true,
       hiddenWorkspaces: []
     },
     counts: { review: 0, working: 0, done: 0 },
@@ -431,13 +444,49 @@ export default function Panel() {
     error: null
   }
 
+  const hostOptions = [
+    { value: ALL_HOSTS, label: `全部主机（待审 ${data.counts.review} / 运行 ${data.counts.working}）` },
+    ...data.hosts.map((h) => {
+      const stats: string[] = []
+      if (h.reviewCount > 0) stats.push(`待审 ${h.reviewCount}`)
+      if (h.workingCount > 0) stats.push(`运行 ${h.workingCount}`)
+      if (h.error) stats.push('同步失败')
+      const suffix = stats.length > 0 ? `（${stats.join(' / ')}）` : ''
+      return { value: h.key, label: `${h.name}${suffix}` }
+    })
+  ]
+  const validHostFilter = hostOptions.some((o) => o.value === selectedHost) ? selectedHost : ALL_HOSTS
+  const hostScopedCards = validHostFilter === ALL_HOSTS ? data.cards : data.cards.filter((c) => c.env === validHostFilter)
+  const hostScopedWorkspaces =
+    validHostFilter === ALL_HOSTS
+      ? data.workspaces
+      : [...hostScopedCards.reduce((map, card) => {
+          const ws = map.get(card.workspace) ?? {
+            name: card.workspace,
+            repo: card.repo,
+            reviewCount: 0,
+            workingCount: 0
+          }
+          if (card.bucket === 'review') ws.reviewCount += 1
+          if (card.bucket === 'working') ws.workingCount += 1
+          map.set(card.workspace, ws)
+          return map
+        }, new Map<string, { name: string; repo: string; reviewCount: number; workingCount: number }>())
+          .values()]
+  const hostScopedReviewCount = hostScopedCards.filter((c) => c.bucket === 'review').length
+
   const wsOptions = [
-    { value: ALL_WORKSPACES, label: `全部工作区（待审 ${data.counts.review} / 运行 ${data.counts.working}）` },
+    {
+      value: ALL_WORKSPACES,
+      label: `全部工作区（待审 ${hostScopedCards.filter((c) => c.bucket === 'review').length} / 运行 ${
+        hostScopedCards.filter((c) => c.bucket === 'working').length
+      }）`
+    },
     {
       value: FOCUSED_WORKSPACE,
       label: data.focusedWorkspace ? `跟随当前工作区：${data.focusedWorkspace}` : '跟随当前工作区'
     },
-    ...data.workspaces.map((w) => {
+    ...hostScopedWorkspaces.map((w) => {
       const stats: string[] = []
       if (w.reviewCount > 0) stats.push(`待审 ${w.reviewCount}`)
       if (w.workingCount > 0) stats.push(`运行 ${w.workingCount}`)
@@ -456,8 +505,8 @@ export default function Panel() {
         : validFilter
 
   const visibleCards = effectiveWorkspace
-    ? data.cards.filter((c) => c.workspace === effectiveWorkspace)
-    : data.cards
+    ? hostScopedCards.filter((c) => c.workspace === effectiveWorkspace)
+    : hostScopedCards
 
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
   const workingCards = visibleCards.filter((c) => c.bucket === 'working')
@@ -481,20 +530,48 @@ export default function Panel() {
         />
       </Row>
 
-      <Select
-        label="筛选工作区"
-        labelHidden
-        value={validFilter}
-        options={wsOptions}
-        onChange={(val) => {
-          set(workspaceFilter, val)
-          set(notice, null)
-        }}
-      />
+      <Row gap="xs" wrap align="center">
+        <Box grow>
+          <Select
+            label="筛选主机"
+            labelHidden
+            value={validHostFilter}
+            options={hostOptions}
+            onChange={(val) => {
+              set(hostFilter, val)
+              set(notice, null)
+            }}
+          />
+        </Box>
+        <Box grow>
+          <Select
+            label="筛选工作区"
+            labelHidden
+            value={validFilter}
+            options={wsOptions}
+            onChange={(val) => {
+              set(workspaceFilter, val)
+              set(notice, null)
+            }}
+          />
+        </Box>
+      </Row>
 
       {data.error ? (
         <Callout tone="danger" title="同步受阻" icon="error">
           <Text size="xs">{data.error}</Text>
+        </Callout>
+      ) : null}
+
+      {data.warnings.length > 0 ? (
+        <Callout tone="warning" title="部分主机同步异常" icon="warning">
+          <Stack gap="xs">
+            {data.warnings.map((warning, index) => (
+              <Text key={index} size="xs">
+                {warning}
+              </Text>
+            ))}
+          </Stack>
         </Callout>
       ) : null}
 
@@ -520,14 +597,14 @@ export default function Panel() {
             icon="check"
             title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
             description={
-              effectiveWorkspace && data.counts.review > 0
-                ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
+              effectiveWorkspace && hostScopedReviewCount > 0
+                ? `其他工作区还有 ${hostScopedReviewCount} 条待审查对话。`
                 : '助手回复后会自动停在这里，直到你回复或手动点「确认完成」。'
             }
           >
-            {effectiveWorkspace && data.counts.review > 0 ? (
+            {effectiveWorkspace && hostScopedReviewCount > 0 ? (
               <Button size="xs" variant="outline" onPress={() => set(workspaceFilter, ALL_WORKSPACES)}>
-                {`查看全部工作区（${data.counts.review}）`}
+                {`查看全部工作区（${hostScopedReviewCount}）`}
               </Button>
             ) : null}
           </EmptyState>
@@ -582,7 +659,7 @@ export default function Panel() {
                           {card.title}
                         </Text>
                         <Text size="xs" muted>
-                          {card.workspace} / {agentLabel(card.agent)}
+                          {card.hostName} / {card.workspace} / {agentLabel(card.agent)}
                         </Text>
                       </Stack>
                       <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleReopen(card.id)}>
