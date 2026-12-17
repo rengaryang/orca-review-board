@@ -1,8 +1,9 @@
 // Background worker for local.review-board:
 // - Persists review states in orca.storage (`storage:own`)
-// - Reconciles live Orca sessions on agent/workspace events and light background polling
-// - Updates the Orca status bar badge and optionally sends desktop notifications
-// - Answers panel RPC requests for complete, reopen, open workspace, reply detail, and quick reply
+// - Reconciles live Orca sessions + orchestration Runs/tickets + ephemeral Bot Needs you items
+// - Keeps board.get fast with stale-while-revalidate while slow remotes revalidate in the background
+// - Runs scheduled/manual queue scans, Doctor checks, and status bar/notification updates
+// - Answers panel RPC requests for cards, Run details/actions, scan and doctor
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   LOCAL_HOST,
@@ -13,8 +14,13 @@ import {
   type BoardHost,
   type BoardSettingsView,
   type BoardSnapshot,
+  type DoctorStatusView,
   type HostOption,
   type LiveSession,
+  type ReviewCard,
+  type RunBoardSummary,
+  type ScanStatusView,
+  type WorkspaceOption,
   type WorkspaceScopeSetting
 } from './protocol'
 import {
@@ -35,8 +41,53 @@ import {
   reopenCardToReview,
   type PersistedReviewStore
 } from './state'
+import { OsaCli, hostEnvironment } from './osaCli'
+import { collectRunsAcrossHosts, type HostRunCollection } from './osaCollect'
+import {
+  QUEUE_SCAN_INTERVALS,
+  SUPPORTED_SCHEMA_VERSION,
+  emptyRunBoardSnapshot,
+  type DoctorReport,
+  type PersistedRunStore,
+  type QueueScanEvery,
+  type RunBoardSnapshot,
+  type RunCardDescriptor,
+  type RunStats,
+  type ScanResult,
+  type ScanSummary
+} from './osaProtocol'
+import {
+  buildRunDescriptors,
+  buildScanItems,
+  confirmRunCard,
+  filterRunSnapshotForQuery,
+  isRunCardId,
+  normalizeRunStore,
+  reconcileRunCards,
+  reopenRunCard,
+  runMessageCardId,
+  summarizeScanItems
+} from './osaState'
+import { cachePreview, migrateCache } from './osaCache'
+import { dispatchScanNotifications, statusBarValue } from './osaNotify'
+import { defaultPluginRoot, hostCapabilities, runDoctor } from './osaDoctor'
+import { buildRunDetail, resolveRunSelection } from './osaDetail'
+import {
+  BotNeedsYouClient,
+  botItemToReviewCard,
+  botNeedsYouNotificationKeys,
+  createBotNeedsYouClient,
+  mergeBotNeedsYouBots,
+  type BotNeedsYouCollection,
+  type BotNeedsYouItem
+} from './botNeedsYou'
 
 const STORE_KEY = 'review-store-v1'
+const RUN_STORE_KEY = 'review-runs-v1'
+const RUN_CACHE_KEY = 'review-runs-cache-v1'
+const SCAN_KEY = 'review-scan-v1'
+const DOCTOR_KEY = 'review-doctor-v1'
+const BOT_NOTIFY_KEY = 'review-bot-notify-v1'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
 // One refresh has a hard budget shared by every host; slow hosts time out independently.
@@ -49,6 +100,18 @@ const REMOTE_HOST_TTL_MS = 30_000
 const MANUAL_REMOTE_MIN_AGE_MS = 5_000
 const REMOTE_FAILURE_BACKOFF_MS = 10_000
 const EVENT_REFRESH_THROTTLE_MS = 2_000
+const EVENT_SCAN_DEBOUNCE_MS = 2_000
+const DEFAULT_RUN_LIMIT = 20
+const SCAN_RUN_LIMIT = 100
+const MAX_RUN_CARDS = 300
+const MAX_BOT_CARDS = 100
+
+const SCAN_INTERVALS: Record<Exclude<QueueScanEvery, 'off'>, number> = {
+  '15m': 15 * 60_000,
+  '30m': 30 * 60_000,
+  '1h': 60 * 60_000,
+  '6h': 6 * 60 * 60_000
+}
 
 export interface RefreshTimingConfig {
   refreshBudgetMs: number
@@ -75,6 +138,8 @@ const DEFAULT_REFRESH_TIMING: RefreshTimingConfig = {
 }
 
 let injectedAdapter: OrcaCliAdapter | null = null
+let injectedOsaCli: OsaCli | null = null
+let injectedBotClient: BotNeedsYouClient | null = null
 let timingForTests: Partial<RefreshTimingConfig> | null = null
 let activeStop: (() => void) | null = null
 
@@ -95,6 +160,43 @@ interface HostReadOutcome {
   ok: boolean
   sessions: LiveSession[]
   error?: string
+}
+
+interface StoredScanRecord {
+  lastScanAt: string
+  lastSuccessAt: string
+  lastError: string
+  summary: ScanSummary | null
+  notified: Record<string, string>
+  lastWarnings: string[]
+  notificationCount: number
+}
+
+interface CollectedRunsData {
+  snapshot: RunBoardSnapshot
+  descriptors: RunCardDescriptor[]
+  stats: RunStats
+  successCount: number
+  hostCollections: Map<string, HostRunCollection>
+  warnings: string[]
+  more: boolean
+}
+
+function defaultWorkerSettings(): FullSettings {
+  return {
+    workspaceScope: 'all',
+    showCompleted: false,
+    showLastReply: true,
+    notifyOnReviewReady: false,
+    seedExistingDoneOnFirstRun: true,
+    includeRemoteHosts: true,
+    includeBots: true,
+    hiddenWorkspaces: [],
+    queueScanEvery: '1h',
+    notifyOnBlocked: true,
+    notifyOnOverdue: true,
+    notifyOnFailed: true
+  }
 }
 
 function budgetTimeoutMessage(budgetMs: number): string {
@@ -168,6 +270,92 @@ function hostPrefix(session: LiveSession): string {
   return host === LOCAL_HOST ? '' : `[${hostLabel(host)}] `
 }
 
+function mergeCards(sessionCards: ReviewCard[], extraCards: ReviewCard[]): ReviewCard[] {
+  const rank = (card: ReviewCard): number => (card.bucket === 'review' ? 0 : card.bucket === 'working' ? 1 : 2)
+  const reviewRank = (card: ReviewCard): number =>
+    card.source === 'bot-item' ? 0 : card.needsDecision ? 1 : 2
+  return [...sessionCards, ...extraCards].sort((left, right) => {
+    if (rank(left) !== rank(right)) return rank(left) - rank(right)
+    if (left.bucket === 'review' && right.bucket === 'review') {
+      if (reviewRank(left) !== reviewRank(right)) return reviewRank(left) - reviewRank(right)
+      return (right.reviewSinceAt ?? right.updatedAt) - (left.reviewSinceAt ?? left.updatedAt)
+    }
+    if (left.bucket === 'done' && right.bucket === 'done') {
+      return (right.completedAt ?? right.updatedAt) - (left.completedAt ?? left.updatedAt)
+    }
+    return right.updatedAt - left.updatedAt
+  })
+}
+
+function capRunCards(cards: ReviewCard[]): { cards: ReviewCard[]; omitted: number } {
+  if (cards.length <= MAX_RUN_CARDS) return { cards, omitted: 0 }
+  const priority = (card: ReviewCard): number => {
+    if (card.bucket === 'review' && card.needsDecision) return 0
+    if (card.bucket === 'review') return 1
+    if (card.bucket === 'working') return 2
+    return 3
+  }
+  const sorted = [...cards].sort(
+    (left, right) =>
+      priority(left) - priority(right) ||
+      (right.reviewSinceAt ?? right.updatedAt) - (left.reviewSinceAt ?? left.updatedAt)
+  )
+  return { cards: sorted.slice(0, MAX_RUN_CARDS), omitted: sorted.length - MAX_RUN_CARDS }
+}
+
+function trimBotCardForSnapshot(card: ReviewCard): ReviewCard {
+  const clip = (value: string | undefined, max: number): string | undefined =>
+    value && value.length > max ? `${value.slice(0, max)}...` : value
+  return {
+    ...card,
+    questionText: clip(card.questionText, 8000),
+    questionGist: clip(card.questionGist, 500),
+    itemDescription: clip(card.itemDescription, 8000),
+    questionDecisions: card.questionDecisions?.slice(0, 10).map((decision) => ({
+      ...decision,
+      replies: decision.replies.slice(0, 20).map((reply) => ({
+        ...reply,
+        label: clip(reply.label, 200) || reply.label,
+        ...(reply.detail ? { detail: clip(reply.detail, 500) } : {})
+      }))
+    })),
+    itemLinks: card.itemLinks?.slice(0, 12)
+  }
+}
+
+function buildScanStatus(record: StoredScanRecord | null): ScanStatusView | null {
+  if (!record) return null
+  const summary = record.summary
+  return {
+    ok: !record.lastError,
+    scannedAt: record.lastScanAt,
+    summary: {
+      blocked: summary?.blocked ?? 0,
+      unanswered: summary?.unanswered ?? 0,
+      overduePending: summary?.overduePending ?? 0,
+      failed: summary?.failed ?? 0,
+      noRouter: summary?.noRouter ?? 0,
+      total: summary?.total ?? 0,
+      itemsTruncated: summary?.itemsTruncated ?? false
+    },
+    notificationCount: record.notificationCount || 0,
+    ...(record.lastError ? { error: record.lastError } : {}),
+    warnings: record.lastWarnings || []
+  }
+}
+
+function buildDoctorStatus(report: DoctorReport | null): DoctorStatusView | null {
+  if (!report) return null
+  return {
+    ok: report.ok,
+    checkedAt: report.checkedAt,
+    cliVersion: report.cliVersion,
+    runtimeVersion: report.runtimeVersion,
+    errors: report.errors,
+    warnings: report.warnings
+  }
+}
+
 /** Test/check hook: inject a mock Orca CLI adapter so tests and `plugin check` never spawn real CLI processes. */
 export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
   injectedAdapter = adapter
@@ -178,6 +366,16 @@ export function __setRefreshTimingForTests(overrides: Partial<RefreshTimingConfi
   timingForTests = overrides
 }
 
+/** Test hook: inject a deterministic orchestration CLI for Run/ticket/scan/doctor tests. */
+export function __setOsaCliForTests(cli: OsaCli | null): void {
+  injectedOsaCli = cli
+}
+
+/** Test hook: inject a deterministic Bot item client for Needs you tests. */
+export function __setBotNeedsYouClientForTests(client: BotNeedsYouClient | null): void {
+  injectedBotClient = client
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   // Defensive cleanup in case Orca re-activates without calling deactivate().
   activeStop?.()
@@ -185,6 +383,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const cli = injectedAdapter ?? createOrcaCliAdapter()
   const isTestAdapter = injectedAdapter !== null
+  const osaCli = injectedOsaCli ?? (isTestAdapter ? null : new OsaCli())
+  const botClient = injectedBotClient ?? (isTestAdapter ? null : createBotNeedsYouClient())
   const timing: RefreshTimingConfig = {
     ...DEFAULT_REFRESH_TIMING,
     ...(isTestAdapter ? { initialRefresh: false } : {}),
@@ -204,9 +404,35 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastCommittedHostsSignature = hostListSignature([LOCAL_HOST_INFO])
   let lastCommittedDiscoveryWarnings: string[] = []
 
+  let hostRunCollections = new Map<string, HostRunCollection>()
+  let runStore: PersistedRunStore = normalizeRunStore(null)
+  let latestRunSnapshot: RunBoardSnapshot = emptyRunBoardSnapshot(0)
+  let latestRunCache: RunBoardSnapshot = emptyRunBoardSnapshot(0)
+  let lastRunDescriptors: RunCardDescriptor[] = []
+  let lastRunCards: ReviewCard[] = []
+  let runWarnings: string[] = []
+  let lastRunStoreJson = ''
+  let lastRunCacheJson = ''
+  let botItemsByBot = new Map<string, BotNeedsYouItem[]>()
+  let botItems: BotNeedsYouItem[] = []
+  let botWarnings: string[] = []
+  let botNotifyKeys: Record<string, number> = {}
+  let botNotifyBaselineDone = false
+  let scanRecord: StoredScanRecord | null = null
+  let doctorRecord: DoctorReport | null = null
+  let runStateLoaded = false
+  let runStatePromise: Promise<void> | null = null
+  let auxRefreshInFlight: Promise<BoardSnapshot | null> | null = null
+  let scanInFlight: Promise<ScanResult> | null = null
+  let doctorInFlight: Promise<DoctorReport> | null = null
+  let currentSettings: FullSettings = defaultWorkerSettings()
+
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let trailingRefreshTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let scanTimer: ReturnType<typeof setInterval> | null = null
+  let eventScanTimer: ReturnType<typeof setTimeout> | null = null
+  let startupScanTimer: ReturnType<typeof setTimeout> | null = null
   let refreshInFlight: Promise<BoardSnapshot | null> | null = null
   let refreshPending = false
   let lastRefreshStartedAt = 0
@@ -228,7 +454,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const all = await orca.settings.get()
       const scope: WorkspaceScopeSetting = all.workspaceScope === 'focused' ? 'focused' : 'all'
-      return {
+      const queueScanEvery: QueueScanEvery = QUEUE_SCAN_INTERVALS.includes(all.queueScanEvery as QueueScanEvery)
+        ? (all.queueScanEvery as QueueScanEvery)
+        : '1h'
+      currentSettings = {
         workspaceScope: scope,
         showCompleted: all.showCompleted === true,
         showLastReply: all.showLastReply !== false,
@@ -236,20 +465,60 @@ export default function activate(orca: OrcaWorkerApi): void {
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
         includeRemoteHosts: all.includeRemoteHosts !== false,
         includeBots: all.includeBots !== false,
-        hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
+        hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces),
+        queueScanEvery,
+        notifyOnBlocked: all.notifyOnBlocked !== false,
+        notifyOnOverdue: all.notifyOnOverdue !== false,
+        notifyOnFailed: all.notifyOnFailed !== false
       }
+      return currentSettings
     } catch {
-      return {
-        workspaceScope: 'all',
-        showCompleted: false,
-        showLastReply: true,
-        notifyOnReviewReady: false,
-        seedExistingDoneOnFirstRun: true,
-        includeRemoteHosts: true,
-        includeBots: true,
-        hiddenWorkspaces: []
-      }
+      return currentSettings
     }
+  }
+
+  async function ensureRunStateLoaded(): Promise<void> {
+    if (runStateLoaded) return
+    if (!runStatePromise) {
+      runStatePromise = (async () => {
+        runStore = normalizeRunStore(await orca.storage.get(RUN_STORE_KEY))
+        lastRunStoreJson = JSON.stringify(runStore)
+        const cached = migrateCache(await orca.storage.get(RUN_CACHE_KEY))
+        if (cached) {
+          lastRunCacheJson = JSON.stringify(cached)
+          latestRunCache = cached
+          latestRunSnapshot = cached
+          const { descriptors } = buildRunDescriptors(
+            cached.runs,
+            cached.workspaces,
+            cached.projects,
+            cached.refreshedAt || Date.now()
+          )
+          lastRunDescriptors = descriptors
+          lastRunCards = reconcileRunCards(runStore, descriptors, {
+            now: Date.now(),
+            bootstrapped: true
+          }).cards
+        }
+        const scanRaw = await orca.storage.get(SCAN_KEY)
+        if (scanRaw && typeof scanRaw === 'object') scanRecord = scanRaw as unknown as StoredScanRecord
+        const doctorRaw = await orca.storage.get(DOCTOR_KEY)
+        if (doctorRaw && typeof doctorRaw === 'object') doctorRecord = doctorRaw as unknown as DoctorReport
+        const botNotifyRaw = await orca.storage.get(BOT_NOTIFY_KEY)
+        if (botNotifyRaw && typeof botNotifyRaw === 'object') {
+          const keys = (botNotifyRaw as { keys?: unknown }).keys
+          if (keys && typeof keys === 'object') {
+            botNotifyKeys = { ...(keys as Record<string, number>) }
+            botNotifyBaselineDone = true
+          }
+        }
+        runStateLoaded = true
+      })().catch((err) => {
+        orca.log(`load run state failed: ${errorMessage(err, '未知错误')}`)
+        runStateLoaded = true
+      })
+    }
+    await runStatePromise
   }
 
   async function loadStore(): Promise<PersistedReviewStore> {
@@ -265,45 +534,55 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function updateStatusBar(counts: { review: number; working: number }): Promise<void> {
+  async function updateStatusBar(snapshot: BoardSnapshot): Promise<void> {
+    const value = statusBarValue({
+      todo: snapshot.counts.review,
+      urgent: snapshot.runSummary?.urgent ?? 0,
+      working: snapshot.counts.working,
+      needsYou: snapshot.botNeedsYou?.count ?? 0,
+      scan: scanRecord?.summary ?? null,
+      scanError: scanRecord?.lastError || undefined
+    })
     try {
-      if (counts.review > 0) {
-        const suffix = counts.working > 0 ? ` / 进行中 ${counts.working}` : ''
-        await orca.host.call('statusBar.update', {
-          id: 'review-badge',
-          text: `待审查 ${counts.review}${suffix}`,
-          icon: 'bell',
-          tone: 'warning',
-          tooltip: `有 ${counts.review} 条对话等待你审查，点击打开审查看板`,
-          visible: true
-        })
-      } else if (counts.working > 0) {
-        await orca.host.call('statusBar.update', {
-          id: 'review-badge',
-          text: `进行中 ${counts.working}`,
-          icon: 'activity',
-          tone: 'accent',
-          tooltip: `有 ${counts.working} 条对话正在运行，点击打开审查看板`,
-          visible: true
-        })
-      } else {
-        await orca.host.call('statusBar.update', {
-          id: 'review-badge',
-          text: '审查看板',
-          icon: 'check',
-          tone: 'success',
-          tooltip: '当前没有待审查对话，点击打开审查看板',
-          visible: true
-        })
-      }
+      await orca.host.call('statusBar.update', { id: 'review-badge', ...value })
     } catch {
       // Ignore status bar update errors in headless or test environments.
     }
   }
 
   async function buildSnapshot(store: PersistedReviewStore, preloadedSettings?: FullSettings): Promise<BoardSnapshot> {
+    await ensureRunStateLoaded()
     const fullSettings = preloadedSettings ?? (await readSettings())
-    const { cards, workspaces, counts } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
+    const { cards: sessionCards } = buildCards(store, liveSessions, fullSettings.hiddenWorkspaces)
+    const visibleRunCards = lastRunCards.filter((card) => !isWorkspaceHidden(card.workspace, fullSettings.hiddenWorkspaces))
+    const cappedRun = capRunCards(visibleRunCards)
+    const botCardsAll = botItems
+      .map(botItemToReviewCard)
+      .filter((card) => !isWorkspaceHidden(card.workspace, fullSettings.hiddenWorkspaces))
+    const botCards = botCardsAll.slice(0, MAX_BOT_CARDS).map(trimBotCardForSnapshot)
+    const cards = mergeCards(sessionCards, [...botCards, ...cappedRun.cards])
+
+    const counts = { review: 0, working: 0, done: 0 }
+    for (const card of cards) counts[card.bucket] += 1
+
+    const wsMap = new Map<string, WorkspaceOption>()
+    for (const card of cards) {
+      const ws = wsMap.get(card.workspace) ?? {
+        name: card.workspace,
+        repo: card.repo,
+        reviewCount: 0,
+        workingCount: 0
+      }
+      if (card.bucket === 'review') ws.reviewCount += 1
+      if (card.bucket === 'working') ws.workingCount += 1
+      wsMap.set(card.workspace, ws)
+    }
+    const workspaces = [...wsMap.values()].sort((a, b) => {
+      if (b.reviewCount !== a.reviewCount) return b.reviewCount - a.reviewCount
+      if (b.workingCount !== a.workingCount) return b.workingCount - a.workingCount
+      return a.name.localeCompare(b.name, 'zh-Hans-CN')
+    })
+
     const countsByHost = new Map<string, { review: number; working: number }>()
     for (const card of cards) {
       const hostCounts = countsByHost.get(card.env) ?? { review: 0, working: 0 }
@@ -319,11 +598,62 @@ export default function activate(orca: OrcaWorkerApi): void {
         workingCount: hostCounts?.working ?? 0
       }
     })
+    const knownHostKeys = new Set(hosts.map((host) => host.key))
+    for (const [key, hostCounts] of countsByHost) {
+      if (knownHostKeys.has(key)) continue
+      hosts.push({
+        key,
+        name: hostLabel(key),
+        kind: key === LOCAL_HOST ? 'local' : 'remote',
+        reviewCount: hostCounts.review,
+        workingCount: hostCounts.working,
+        error: null
+      })
+    }
+
+    const stats = latestRunSnapshot.stats
+    const runReviewCards = visibleRunCards.filter((card) => card.bucket === 'review')
+    const sessionNeedsDecision = sessionCards.filter((card) => card.bucket === 'review' && card.needsDecision).length
+    const runUrgent = runReviewCards.filter(
+      (card) =>
+        card.ticketStatus === 'blocked' ||
+        card.ticketStatus === 'failed' ||
+        card.ticketStatus === 'overdue-pending'
+    ).length
+    const runSummary: RunBoardSummary = {
+      totalRuns: stats.totalRuns,
+      activeTasks: stats.activeTasks,
+      completedTasks: stats.completedTasks,
+      blockedTasks: stats.blockedTasks,
+      failedTasks: stats.failedTasks,
+      overduePendingTasks: stats.overduePendingTasks,
+      unansweredMessages: stats.actionableMessages,
+      noRouterRuns: stats.noRouterRuns,
+      urgent: sessionNeedsDecision + runUrgent + botCards.length,
+      todo: counts.review,
+      truncated: Boolean(latestRunCache.cache?.truncated),
+      omittedRuns: latestRunCache.cache?.omittedRuns ?? 0,
+      omittedTasks: latestRunCache.cache?.omittedTasks ?? 0,
+      omittedMessages: latestRunCache.cache?.omittedMessages ?? 0,
+      omittedWorkspaces: latestRunCache.cache?.omittedWorkspaces ?? 0,
+      warnings: [...runWarnings]
+    }
+    const allWarnings = [...new Set([...syncWarnings, ...runWarnings, ...botWarnings])]
+    if (cappedRun.omitted > 0) {
+      allWarnings.push(
+        `Run / 工单卡片较多，仅展示最重要的 ${MAX_RUN_CARDS} 项（省略 ${cappedRun.omitted} 项）；可在 Run / 工单面板搜索定位。`
+      )
+    }
+    if (botCardsAll.length > botCards.length) {
+      allWarnings.push(
+        `Bot Needs you 事项较多，仅展示前 ${botCards.length} 项（省略 ${botCardsAll.length - botCards.length} 项）。`
+      )
+    }
     return {
       cards,
       workspaces,
       hosts,
-      warnings: syncWarnings,
+      warnings: allWarnings,
       focusedWorkspace,
       settings: {
         workspaceScope: fullSettings.workspaceScope,
@@ -332,9 +662,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         notifyOnReviewReady: fullSettings.notifyOnReviewReady,
         includeRemoteHosts: fullSettings.includeRemoteHosts,
         includeBots: fullSettings.includeBots,
-        hiddenWorkspaces: fullSettings.hiddenWorkspaces
+        hiddenWorkspaces: fullSettings.hiddenWorkspaces,
+        queueScanEvery: fullSettings.queueScanEvery,
+        notifyOnBlocked: fullSettings.notifyOnBlocked,
+        notifyOnOverdue: fullSettings.notifyOnOverdue,
+        notifyOnFailed: fullSettings.notifyOnFailed
       },
       counts,
+      runSummary,
+      botNeedsYou: {
+        count: botCards.length,
+        bots: new Set(botItems.map((item) => `${item.host}::${item.botName}`)).size,
+        warnings: [...botWarnings]
+      },
+      scan: buildScanStatus(scanRecord),
+      doctor: buildDoctorStatus(doctorRecord),
       refreshedAt,
       error: lastError
     }
@@ -343,7 +685,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Order out-of-band status-bar / panel pushes the same way the storage commits were ordered. */
   function emitSnapshot(snapshot: BoardSnapshot, push = true): Promise<BoardSnapshot> {
     const run = publishQueue.then(async () => {
-      await updateStatusBar(snapshot.counts)
+      await updateStatusBar(snapshot)
       if (push && !disposed) orca.panels.post('board.changed', snapshot)
     })
     publishQueue = run.catch(() => undefined)
@@ -434,6 +776,248 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  function scanTimerInterval(every: QueueScanEvery): number | null {
+    return every === 'off' ? null : SCAN_INTERVALS[every]
+  }
+
+  function resetScanTimer(every: QueueScanEvery): void {
+    if (scanTimer) clearInterval(scanTimer)
+    scanTimer = null
+    if (disposed || !timing.initialRefresh || !osaCli) return
+    const ms = scanTimerInterval(every)
+    if (!ms) return
+    scanTimer = setInterval(() => {
+      if (!disposed) void enqueueScan('scheduled', false)
+    }, ms)
+  }
+
+  function scheduleEventScan(): void {
+    if (disposed || !timing.initialRefresh || !osaCli || currentSettings.queueScanEvery === 'off') return
+    if (eventScanTimer) clearTimeout(eventScanTimer)
+    eventScanTimer = setTimeout(() => {
+      eventScanTimer = null
+      if (!disposed) void enqueueScan('event', false)
+    }, EVENT_SCAN_DEBOUNCE_MS)
+  }
+
+  async function collectRunsData(
+    hosts: BoardHost[],
+    limit: number,
+    force: boolean
+  ): Promise<CollectedRunsData | null> {
+    if (!osaCli) return null
+    const collection = await collectRunsAcrossHosts(osaCli, hosts, { limit, force })
+    const nextMap = new Map(hostRunCollections)
+    let successCount = 0
+    for (const outcome of collection.hosts) {
+      if (outcome.ok) {
+        nextMap.set(outcome.host.key, outcome)
+        successCount += 1
+      }
+    }
+    const active = hosts
+      .map((host) => nextMap.get(host.key))
+      .filter((value): value is HostRunCollection => Boolean(value))
+    const runs = active.flatMap((item) => item.runs)
+    const workspaces = active.flatMap((item) => item.workspaces)
+    const projects = active.flatMap((item) => item.projects)
+    const agents = active.flatMap((item) => item.agents)
+    const more = active.some((item) => item.more)
+    const now = Date.now()
+    const { descriptors, stats } = buildRunDescriptors(runs, workspaces, projects, now)
+    return {
+      snapshot: {
+        runs,
+        workspaces,
+        projects,
+        agents,
+        stats,
+        more,
+        warnings: collection.warnings,
+        refreshedAt: now
+      },
+      descriptors,
+      stats,
+      successCount,
+      hostCollections: nextMap,
+      warnings: collection.warnings,
+      more
+    }
+  }
+
+  async function applyRunsData(data: CollectedRunsData, now: number): Promise<void> {
+    if (data.successCount === 0) {
+      runWarnings = data.warnings.length ? data.warnings : ['Run / 工单读取失败']
+      return
+    }
+    hostRunCollections = data.hostCollections
+    const reconciled = reconcileRunCards(runStore, data.descriptors, {
+      now,
+      bootstrapped: true
+    })
+    runStore = reconciled.store
+    lastRunDescriptors = data.descriptors
+    lastRunCards = reconciled.cards
+    runWarnings = data.warnings
+    const priority = [
+      ...new Set(
+        reconciled.cards
+          .filter((card) => card.bucket === 'review' && card.runId)
+          .map((card) => card.runId!)
+      )
+    ]
+    const cached = cachePreview(data.snapshot, priority)
+    latestRunSnapshot = data.snapshot
+    latestRunCache = cached
+    try {
+      const storeJson = JSON.stringify(runStore)
+      if (storeJson !== lastRunStoreJson) {
+        await orca.storage.set(RUN_STORE_KEY, runStore as unknown as Record<string, never>)
+        lastRunStoreJson = storeJson
+      }
+      const cacheJson = JSON.stringify(cached)
+      if (cacheJson !== lastRunCacheJson) {
+        await orca.storage.set(RUN_CACHE_KEY, cached as unknown as Record<string, never>)
+        lastRunCacheJson = cacheJson
+      }
+    } catch (err) {
+      orca.log(`persist run state failed: ${errorMessage(err, '存储写入失败')}`)
+    }
+  }
+
+  async function persistRunStore(): Promise<void> {
+    const storeJson = JSON.stringify(runStore)
+    if (storeJson === lastRunStoreJson) return
+    await orca.storage.set(RUN_STORE_KEY, runStore as unknown as Record<string, never>)
+    lastRunStoreJson = storeJson
+  }
+
+  async function applyBotCollection(
+    collection: BotNeedsYouCollection,
+    now: number
+  ): Promise<BotNeedsYouItem[]> {
+    const merged = mergeBotNeedsYouBots(botItemsByBot, collection)
+    botItemsByBot = merged.map
+    botItems = merged.items
+    botWarnings = merged.warnings
+    const { fresh, next } = botNeedsYouNotificationKeys(botItems, botNotifyKeys, now)
+    const previousNotifyJson = JSON.stringify(botNotifyKeys)
+    botNotifyKeys = next
+    try {
+      if (JSON.stringify(botNotifyKeys) !== previousNotifyJson) {
+        await orca.storage.set(BOT_NOTIFY_KEY, { keys: botNotifyKeys } as unknown as Record<string, never>)
+      }
+    } catch {
+      // Notification dedupe is best effort; items remain in memory.
+    }
+    if (!botNotifyBaselineDone) {
+      botNotifyBaselineDone = true
+      return []
+    }
+    return fresh
+  }
+
+  function notifyBotNeedsYou(fresh: BotNeedsYouItem[]): void {
+    if (fresh.length === 0) return
+    if (fresh.length === 1) {
+      const item = fresh[0]
+      const prefix = item.host === LOCAL_HOST ? '' : `[${hostLabel(item.host)}] `
+      void orca.host
+        .call('notifications.show', {
+          title: `Bot Needs you：${prefix}${item.botName} · ${item.title}`.slice(0, 120),
+          body: (item.question.gist || item.question.text || item.description || 'Bot 需要你确认').slice(0, 1000)
+        })
+        .catch(() => undefined)
+      return
+    }
+    void orca.host
+      .call('notifications.show', {
+        title: `有 ${fresh.length} 条 Bot Needs you 待确认`,
+        body: fresh
+          .slice(0, 5)
+          .map((item) => `${item.botName} · ${item.title}`)
+          .join('\n')
+          .slice(0, 1000)
+      })
+      .catch(() => undefined)
+  }
+
+  async function refreshAuxData(opts: {
+    hosts: BoardHost[]
+    settings: FullSettings
+    forceRuns?: boolean
+    limit?: number
+  }): Promise<BoardSnapshot | null> {
+    if (!osaCli && !botClient) return null
+    const now = Date.now()
+    const hosts = opts.hosts.length ? opts.hosts : [LOCAL_HOST_INFO]
+    const runsPromise: Promise<CollectedRunsData | { error: string } | null> = osaCli
+      ? collectRunsData(hosts, opts.limit ?? DEFAULT_RUN_LIMIT, opts.forceRuns === true).catch((err) => ({
+          error: errorMessage(err, 'Run / 工单读取失败')
+        }))
+      : Promise.resolve(null)
+    const botPromise: Promise<BotNeedsYouCollection | null> =
+      botClient && opts.settings.includeBots
+        ? botClient
+            .listNeedsYou({
+              includeBots: true,
+              includeRemote: opts.settings.includeRemoteHosts,
+              force: opts.forceRuns === true
+            })
+            .catch((err) => ({
+              bots: [],
+              items: [],
+              warnings: [`Bot Needs you 读取失败：${errorMessage(err, '未知错误')}`],
+              unreachable: [],
+              listFailed: true
+            }))
+        : Promise.resolve(null)
+    const [runsData, botCollection] = await Promise.all([runsPromise, botPromise])
+    let botFresh: BotNeedsYouItem[] = []
+    const snapshot = await serial(async () => {
+      await ensureRunStateLoaded()
+      if (runsData && 'snapshot' in runsData) {
+        await applyRunsData(runsData, now)
+      } else if (runsData && 'error' in runsData) {
+        runWarnings = [`Run / 工单读取失败：${runsData.error}`]
+      }
+      if (botCollection) {
+        botFresh = await applyBotCollection(botCollection, now)
+      } else if (botClient && !opts.settings.includeBots) {
+        botItemsByBot = new Map()
+        botItems = []
+        botWarnings = []
+      }
+      return buildSnapshot(await loadStore(), opts.settings)
+    })
+    if (!disposed) {
+      await emitSnapshot(snapshot, true)
+      if (opts.settings.notifyOnReviewReady && botFresh.length > 0) notifyBotNeedsYou(botFresh)
+    }
+    return snapshot
+  }
+
+  function startAuxRefresh(opts: {
+    hosts: BoardHost[]
+    settings: FullSettings
+    forceRuns?: boolean
+    limit?: number
+  }): Promise<BoardSnapshot | null> {
+    if (disposed) return Promise.resolve(null)
+    if (auxRefreshInFlight) return auxRefreshInFlight
+    let run: Promise<BoardSnapshot | null>
+    run = refreshAuxData(opts)
+      .catch((err: unknown) => {
+        orca.log(`aux refresh failed: ${errorMessage(err, '未知错误')}`)
+        return null
+      })
+      .finally(() => {
+        if (auxRefreshInFlight === run) auxRefreshInFlight = null
+      })
+    auxRefreshInFlight = run
+    return run
+  }
+
   async function runRefresh(opts: { forceRemote?: boolean } = {}): Promise<BoardSnapshot | null> {
     const startedAt = Date.now()
     const deadlineAt = startedAt + timing.refreshBudgetMs
@@ -479,6 +1063,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!localOutcome.ok) {
         lastError = localOutcome.error || '读取 Orca 会话列表失败'
         orca.log(`listLocalSessions failed: ${lastError}`)
+        if (osaCli || botClient) {
+          void startAuxRefresh({
+            hosts: selectHosts(discoveredHosts, fullSettings.includeRemoteHosts),
+            settings: fullSettings,
+            forceRuns: opts.forceRemote === true
+          })
+        }
         abort.abort()
         return commitState({
           push: true,
@@ -531,6 +1122,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
         if (disposed) return snapshot
       }
+
+      const auxPromise =
+        osaCli || botClient
+          ? raceDeadline(
+              startAuxRefresh({
+                hosts: selectedHosts,
+                settings: fullSettings,
+                forceRuns: opts.forceRemote === true
+              }),
+              deadlineAt,
+              () => null,
+              abort.signal
+            )
+          : Promise.resolve(null)
 
       const remoteRequestStartedAt = Date.now()
       const remoteReads: Promise<void>[] = []
@@ -606,7 +1211,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
       }
       await Promise.all(remoteReads)
-      return snapshot
+      const auxSnap = await auxPromise
+      if (auxSnap) snapshot = auxSnap
+      if (disposed) return snapshot
+      return await serial(async () => buildSnapshot(await loadStore(), fullSettings))
     } finally {
       clearTimeout(deadlineTimer)
       abort.abort()
@@ -684,59 +1292,276 @@ export default function activate(orca: OrcaWorkerApi): void {
     }, timing.eventDebounceMs)
   }
 
-  orca.panels.handle('board.get', async (input) => {
-    if (input?.refresh || refreshedAt === 0) {
-      // Stale-while-revalidate: trigger a single-flight background refresh and wait at most a tiny budget.
-      const refreshed = await waitForRefresh(
-        startRefresh({ forceRemote: Boolean(input?.refresh) }),
-        timing.boardGetWaitMs
-      )
-      if (refreshed) return refreshed
-    }
-    focusedWorkspace = await readFocusedWorkspace()
-    const snapshot = await serial(async () => buildSnapshot(await loadStore()))
-    await updateStatusBar(snapshot.counts)
-    return snapshot
-  })
-
-  orca.panels.handle('card.complete', async ({ id }): Promise<ActionResult> => {
-    const outcome = await serial(async () => {
-      const session = liveSessions.find((s) => s.id === id)
-      if (!session) return { ok: false as const, message: '该对话已关闭或不存在' }
-      if (session.rawState === 'blocked' || session.rawState === 'waiting') {
-        return { ok: false as const, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
+  async function performScan(
+    reason: 'manual' | 'scheduled' | 'event' | 'startup',
+    force: boolean
+  ): Promise<ScanResult> {
+    await ensureRunStateLoaded()
+    const now = new Date()
+    const scannedAt = now.toISOString()
+    const warnings: string[] = []
+    const settings = await readSettings()
+    if (!osaCli) {
+      return {
+        ok: false,
+        scannedAt,
+        summary: {
+          blocked: 0,
+          unanswered: 0,
+          overduePending: 0,
+          failed: 0,
+          noRouter: 0,
+          total: 0,
+          items: [],
+          itemsTruncated: false
+        },
+        notified: scanRecord?.notified || {},
+        notificationCount: 0,
+        warnings: ['Orca CLI 适配器不可用'],
+        error: 'Orca CLI 适配器不可用',
+        reason
       }
-      const nextStore = markCardDone(await loadStore(), session, Date.now())
-      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
-      const fullSettings = await readSettings()
-      const snapshot = await buildSnapshot(nextStore, fullSettings)
-      return { ok: true as const, message: '已确认完成', snapshot }
-    })
-    if (!outcome.ok) return outcome
-    await emitSnapshot(outcome.snapshot)
-    return outcome
-  })
+    }
+    try {
+      const hosts = selectHosts(
+        discoveredHosts.length ? discoveredHosts : [LOCAL_HOST_INFO],
+        settings.includeRemoteHosts
+      )
+      const data = await collectRunsData(hosts, SCAN_RUN_LIMIT, force)
+      if (!data) {
+        return {
+          ok: false,
+          scannedAt,
+          summary: {
+            blocked: 0,
+            unanswered: 0,
+            overduePending: 0,
+            failed: 0,
+            noRouter: 0,
+            total: 0,
+            items: [],
+            itemsTruncated: false
+          },
+          notified: scanRecord?.notified || {},
+          notificationCount: 0,
+          warnings: ['Run / 工单读取不可用'],
+          error: 'Run / 工单读取不可用',
+          reason
+        }
+      }
+      const ok = data.successCount > 0
+      warnings.push(...data.warnings)
+      if (!ok) warnings.push('所有主机的 Run / 工单读取均失败')
+      const scanSnapshot = ok ? data.snapshot : latestRunSnapshot
+      const items = scanSnapshot.runs.length ? buildScanItems(scanSnapshot, now, runStore.records) : []
+      const summary = summarizeScanItems(items)
+      const dispatch = await dispatchScanNotifications({
+        summary,
+        items,
+        previousNotified: scanRecord ? scanRecord.notified : null,
+        settings: {
+          queueScanEvery: settings.queueScanEvery,
+          notifyOnBlocked: settings.notifyOnBlocked,
+          notifyOnOverdue: settings.notifyOnOverdue,
+          notifyOnFailed: settings.notifyOnFailed
+        },
+        notify: async (title, body) => {
+          try {
+            const delivered = await orca.host.call('notifications.show', { title, body })
+            return delivered?.delivered === true
+          } catch {
+            return false
+          }
+        }
+      })
+      warnings.push(...dispatch.warnings)
+      const error = ok ? undefined : warnings[0] || '队列巡检失败'
+      const record: StoredScanRecord = {
+        lastScanAt: scannedAt,
+        lastSuccessAt: ok ? scannedAt : scanRecord?.lastSuccessAt || '',
+        lastError: error || '',
+        summary,
+        notified: dispatch.notified,
+        lastWarnings: warnings,
+        notificationCount: dispatch.notificationCount
+      }
+      scanRecord = record
+      const snapshot = await serial(async () => {
+        try {
+          await orca.storage.set(SCAN_KEY, record as unknown as Record<string, never>)
+        } catch (err) {
+          warnings.push(`巡检结果写入失败：${errorMessage(err, '存储写入失败')}`)
+        }
+        return buildSnapshot(await loadStore(), settings)
+      })
+      if (!disposed) await emitSnapshot(snapshot, true)
+      const result: ScanResult = {
+        ok,
+        scannedAt,
+        summary,
+        notified: dispatch.notified,
+        notificationCount: dispatch.notificationCount,
+        warnings,
+        ...(error ? { error } : {}),
+        reason
+      }
+      try {
+        orca.panels.post('runs.scan.done', result)
+      } catch {
+        // Panel delivery is best effort.
+      }
+      return result
+    } catch (err) {
+      const message = errorMessage(err, '队列巡检失败')
+      warnings.push(message)
+      const record: StoredScanRecord = {
+        lastScanAt: scannedAt,
+        lastSuccessAt: scanRecord?.lastSuccessAt || '',
+        lastError: message,
+        summary: scanRecord?.summary || null,
+        notified: scanRecord?.notified || {},
+        lastWarnings: warnings,
+        notificationCount: 0
+      }
+      scanRecord = record
+      const snapshot = await serial(async () => {
+        try {
+          await orca.storage.set(SCAN_KEY, record as unknown as Record<string, never>)
+        } catch {
+          // Ignore persistence failure while reporting the scan failure.
+        }
+        return buildSnapshot(await loadStore(), settings)
+      })
+      if (!disposed) await emitSnapshot(snapshot, true)
+      const result: ScanResult = {
+        ok: false,
+        scannedAt,
+        summary: record.summary || {
+          blocked: 0,
+          unanswered: 0,
+          overduePending: 0,
+          failed: 0,
+          noRouter: 0,
+          total: 0,
+          items: [],
+          itemsTruncated: false
+        },
+        notified: record.notified,
+        notificationCount: 0,
+        warnings,
+        error: message,
+        reason
+      }
+      try {
+        orca.panels.post('runs.scan.done', result)
+      } catch {
+        // Panel delivery is best effort.
+      }
+      return result
+    }
+  }
 
-  orca.panels.handle('card.reopen', async ({ id }): Promise<ActionResult> => {
-    const outcome = await serial(async () => {
-      const session = liveSessions.find((s) => s.id === id)
-      if (!session) return { ok: false as const, message: '该对话已关闭或不存在' }
-      const nextStore = reopenCardToReview(await loadStore(), session, Date.now())
-      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
-      const fullSettings = await readSettings()
-      const snapshot = await buildSnapshot(nextStore, fullSettings)
-      return { ok: true as const, message: '已移回待我审查', snapshot }
+  function enqueueScan(
+    reason: 'manual' | 'scheduled' | 'event' | 'startup',
+    force: boolean
+  ): Promise<ScanResult> {
+    if (scanInFlight) return scanInFlight
+    scanInFlight = performScan(reason, force).finally(() => {
+      scanInFlight = null
     })
-    if (!outcome.ok) return outcome
-    await emitSnapshot(outcome.snapshot)
-    return outcome
-  })
+    return scanInFlight
+  }
 
-  // Keep `card.open` outside `serial()` so slow UI tab focus never blocks complete/reply/refresh actions.
-  orca.panels.handle('card.open', async ({ id }): Promise<ActionResult> => {
-    if (refreshedAt === 0) await waitForRefresh(startRefresh({}), timing.boardGetWaitMs)
-    const session = liveSessions.find((s) => s.id === id)
-    if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+  async function performDoctor(force: boolean): Promise<DoctorReport> {
+    await ensureRunStateLoaded()
+    if (!force && doctorRecord) return doctorRecord
+    if (doctorInFlight) return doctorInFlight
+    doctorInFlight = (async () => {
+      const settings = await readSettings()
+      const probe = osaCli
+        ? await osaCli.probe({ force })
+        : {
+            cliVersion: '',
+            runtimeVersion: '',
+            contractOk: false,
+            warnings: ['未启用 Orca CLI 适配器'],
+            lastProbeAt: new Date().toISOString()
+          }
+      let has: (method: string) => boolean
+      try {
+        has = typeof orca.host.has === 'function' ? orca.host.has.bind(orca.host) : () => true
+      } catch {
+        has = () => false
+      }
+      const capabilities = hostCapabilities({
+        ...(orca.api ? { api: { major: orca.api.major, minor: orca.api.minor } } : {}),
+        has
+      })
+      let schemaVersion = SUPPORTED_SCHEMA_VERSION
+      try {
+        const [sessionRaw, runRaw] = await Promise.all([
+          orca.storage.get(STORE_KEY),
+          orca.storage.get(RUN_STORE_KEY)
+        ])
+        for (const raw of [sessionRaw, runRaw]) {
+          const version =
+            raw && typeof raw === 'object' && typeof (raw as { version?: unknown }).version === 'number'
+              ? (raw as { version: number }).version
+              : 0
+          if (version > 0) schemaVersion = Math.max(schemaVersion, version)
+        }
+      } catch {
+        // Keep the supported schema version when storage cannot be probed.
+      }
+      const report = runDoctor({
+        probe,
+        host: capabilities,
+        storage: {
+          schemaVersion,
+          supported: SUPPORTED_SCHEMA_VERSION,
+          readOnly: schemaVersion > SUPPORTED_SCHEMA_VERSION,
+          warnings: []
+        },
+        pluginRoot: defaultPluginRoot(),
+        now: new Date()
+      })
+      const snapshot = await serial(async () => {
+        doctorRecord = report
+        try {
+          await orca.storage.set(DOCTOR_KEY, report as unknown as Record<string, never>)
+        } catch {
+          // Doctor result remains available in memory.
+        }
+        return buildSnapshot(await loadStore(), settings)
+      })
+      if (!disposed) await emitSnapshot(snapshot, true)
+      try {
+        orca.panels.post('runs.doctor.done', report)
+      } catch {
+        // Panel delivery is best effort.
+      }
+      return report
+    })().finally(() => {
+      doctorInFlight = null
+    })
+    return doctorInFlight
+  }
+
+  function resolveBoardHost(hostKey?: string): BoardHost {
+    const key = hostKey || LOCAL_HOST
+    const found = discoveredHosts.find((host) => host.key === key)
+    if (found) return found
+    return {
+      ...LOCAL_HOST_INFO,
+      key,
+      name: hostLabel(key),
+      kind: key === LOCAL_HOST ? 'local' : 'remote',
+      id: key,
+      sshConnected: null
+    }
+  }
+
+  async function openSession(session: LiveSession): Promise<ActionResult> {
     // Never auto-complete on open: card stays in Review until user replies or confirms done.
     if (sessionHost(session) !== LOCAL_HOST) {
       // Paired servers are opened through their own `--environment` CLI; the local Orca window cannot click their tabs.
@@ -795,9 +1620,422 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     return cli.focusSession(session)
+  }
+
+  async function openRunSelection(
+    host: BoardHost,
+    selection: { runId: string; taskId?: string; dispatchId?: string; messageId?: string }
+  ): Promise<ActionResult> {
+    if (!osaCli) return { ok: false, message: 'Run / 工单读取不可用' }
+    try {
+      const resolved = await resolveRunSelection(osaCli, host, {
+        host: host.key,
+        runId: selection.runId,
+        ...(selection.taskId ? { taskId: selection.taskId } : {}),
+        ...(selection.dispatchId ? { dispatchId: selection.dispatchId } : {}),
+        ...(selection.messageId ? { messageId: selection.messageId } : {})
+      })
+      const worker = resolved.worker
+      const workspace =
+        worker?.workspace || resolved.run.workers.find((candidate) => candidate.workspace)?.workspace || ''
+      const handle = worker?.terminal || resolved.task?.assignee || resolved.coordinatorHandle || resolved.run.handle
+      if (host.key === LOCAL_HOST) {
+        const matchingSession = liveSessions.find(
+          (session) =>
+            sessionHost(session) === host.key &&
+            ((workspace && (session.worktreeId === workspace || session.workspace === workspace)) ||
+              (resolved.task?.title && session.title === resolved.task.title) ||
+              (handle && (session.paneKey === handle || session.id.endsWith(handle))))
+        )
+        if (matchingSession) return openSession(matchingSession)
+        if (handle && orca.host.has('terminal.focus')) {
+          try {
+            const focused = await orca.host.call('terminal.focus', { terminalId: handle })
+            if (focused?.focused) return { ok: true, message: '已定位执行者窗口' }
+          } catch {
+            // Fall through to workspace open.
+          }
+        }
+        try {
+          const listed = await orca.host.call('workspace.list')
+          const target =
+            listed.workspaces.find(
+              (candidate) =>
+                candidate.id === workspace ||
+                candidate.id === `folder:${workspace}` ||
+                candidate.path === workspace
+            ) ??
+            listed.workspaces.find(
+              (candidate) => Boolean(resolved.run.project) && candidate.project === resolved.run.project
+            )
+          if (target) {
+            const opened = await orca.host.call('workspace.open', { workspaceId: target.id })
+            if (opened?.opened) return { ok: true, message: `已打开工作区「${target.name}」` }
+          }
+        } catch (err) {
+          orca.log(`openRunSelection workspace.open failed: ${(err as Error).message}`)
+        }
+        return { ok: false, message: '没有可定位的窗口或工作区' }
+      }
+      if (handle) {
+        try {
+          await osaCli.switchTerminal(host.key, handle)
+          return { ok: true, message: '已切换到远端执行者窗口' }
+        } catch {
+          // Try activating the worktree next.
+        }
+      }
+      if (workspace) {
+        try {
+          await osaCli.activateWorktree(host.key, workspace)
+          return { ok: true, message: '已激活远端工作区' }
+        } catch {
+          // Fall through with a clear message.
+        }
+      }
+      return { ok: false, message: '未能自动定位远端工作区，请在对应环境打开工作区' }
+    } catch (err) {
+      return { ok: false, message: errorMessage(err, '打开失败') }
+    }
+  }
+
+  async function handleRunReply(input: {
+    host: string
+    runId: string
+    messageId: string
+    text: string
+  }): Promise<ActionResult> {
+    if (!osaCli) return { ok: false, message: 'Run / 工单读取不可用' }
+    const body = (input.text || '').trim()
+    if (!body) return { ok: false, message: '请输入回复内容' }
+    const host = resolveBoardHost(input.host)
+    try {
+      await osaCli.replyMessage(hostEnvironment(host), {
+        messageId: input.messageId,
+        body,
+        runId: input.runId
+      })
+    } catch (err) {
+      return { ok: false, message: errorMessage(err, '回复消息失败') }
+    }
+    const cardId = runMessageCardId(host.key, input.runId, input.messageId)
+    const outcome = await serial(async () => {
+      await ensureRunStateLoaded()
+      const descriptor = lastRunDescriptors.find((candidate) => candidate.id === cardId)
+      const now = Date.now()
+      runStore = confirmRunCard(runStore, cardId, descriptor?.fingerprint || '', now)
+      try {
+        await persistRunStore()
+      } catch {
+        // Keep the in-memory transition even if storage is unavailable.
+      }
+      lastRunCards = lastRunCards.map((card) =>
+        card.id === cardId
+          ? { ...card, bucket: 'done', needsDecision: false, reviewSinceAt: null, completedAt: now }
+          : card
+      )
+      return {
+        ok: true as const,
+        message: '已回复消息，卡片已归档',
+        snapshot: await buildSnapshot(await loadStore(), await readSettings())
+      }
+    })
+    await emitSnapshot(outcome.snapshot)
+    return outcome
+  }
+
+  orca.panels.handle('board.get', async (input) => {
+    if (input?.refresh || refreshedAt === 0) {
+      // Stale-while-revalidate: trigger a single-flight background refresh and wait at most a tiny budget.
+      const refreshed = await waitForRefresh(
+        startRefresh({ forceRemote: Boolean(input?.refresh) }),
+        timing.boardGetWaitMs
+      )
+      if (refreshed) return refreshed
+    }
+    focusedWorkspace = await readFocusedWorkspace()
+    const snapshot = await serial(async () => buildSnapshot(await loadStore()))
+    await updateStatusBar(snapshot)
+    return snapshot
+  })
+
+  orca.panels.handle('runs.list', async (input) => {
+    await ensureRunStateLoaded()
+    const settings = await readSettings()
+    const query = (input?.query || '').trim()
+    const force = input?.force === true
+    if ((osaCli || botClient) && (force || latestRunCache.refreshedAt === 0)) {
+      await startAuxRefresh({
+        hosts: selectHosts(
+          discoveredHosts.length ? discoveredHosts : [LOCAL_HOST_INFO],
+          settings.includeRemoteHosts
+        ),
+        settings,
+        forceRuns: force,
+        ...(typeof input?.limit === 'number' ? { limit: input.limit } : {})
+      })
+    }
+    const reviewPriority = [
+      ...new Set(
+        lastRunCards
+          .filter((card) => card.bucket === 'review' && card.runId)
+          .map((card) => card.runId!)
+      )
+    ]
+    const scopedPriority = [...new Set([...(input?.priorityRunIds || []), ...reviewPriority])]
+    if (query || scopedPriority.length > 0) {
+      const base = latestRunSnapshot.runs.length > 0 ? latestRunSnapshot : latestRunCache
+      const filtered = query ? filterRunSnapshotForQuery(base, query) : base
+      return cachePreview(filtered, scopedPriority)
+    }
+    return latestRunCache
+  })
+
+  orca.panels.handle('runs.detail', async (input) => {
+    if (!osaCli) throw new Error('Run / 工单读取不可用')
+    return buildRunDetail(osaCli, resolveBoardHost(input.host), input)
+  })
+
+  orca.panels.handle('runs.action', async (input): Promise<ActionResult> => {
+    if (!osaCli) return { ok: false, message: 'Run / 工单读取不可用' }
+    const host = resolveBoardHost(input.host)
+    if (input.kind === 'open') {
+      return openRunSelection(host, {
+        runId: input.runId,
+        ...(input.taskId ? { taskId: input.taskId } : {}),
+        ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
+        ...(input.messageId ? { messageId: input.messageId } : {})
+      })
+    }
+    if (input.kind === 'reply') {
+      if (!input.messageId) return { ok: false, message: '缺少要回复的消息' }
+      return handleRunReply({
+        host: host.key,
+        runId: input.runId,
+        messageId: input.messageId,
+        text: input.text || ''
+      })
+    }
+    if (input.kind === 'reassess') {
+      try {
+        const receipt = await osaCli.sendReassess(hostEnvironment(host), {
+          runId: input.runId,
+          ...(input.taskId ? { taskId: input.taskId } : {}),
+          ...(input.dispatchId ? { dispatchId: input.dispatchId } : {})
+        })
+        return {
+          ok: true,
+          message: '已请求 Router 重新判断；原任务状态未变。',
+          receipt: JSON.stringify(receipt, null, 2)
+        }
+      } catch (err) {
+        return { ok: false, message: errorMessage(err, '请求 Router 重新判断失败') }
+      }
+    }
+    return { ok: false, message: '不支持的操作' }
+  })
+
+  orca.panels.handle('runs.scan', (input) =>
+    enqueueScan(input?.reason || 'manual', input?.force === true)
+  )
+
+  orca.panels.handle('runs.doctor', (input) => performDoctor(input?.force === true))
+
+  orca.panels.handle('card.complete', async ({ id }): Promise<ActionResult> => {
+    if (id.startsWith('botitem::')) {
+      return { ok: false, message: 'Bot Needs you 事项请在 Bot 对话中回复确认，处理后会自动消失' }
+    }
+    if (isRunCardId(id)) {
+      const outcome = await serial(async () => {
+        await ensureRunStateLoaded()
+        const descriptor = lastRunDescriptors.find((candidate) => candidate.id === id)
+        const existingCard = lastRunCards.find((card) => card.id === id)
+        if (!descriptor && !existingCard) return { ok: false as const, message: '该工单已不存在，请刷新' }
+        const now = Date.now()
+        runStore = confirmRunCard(runStore, id, descriptor?.fingerprint || '', now)
+        try {
+          await persistRunStore()
+        } catch (err) {
+          return { ok: false as const, message: errorMessage(err, '保存工单状态失败') }
+        }
+        lastRunCards = lastRunCards.map((card) =>
+          card.id === id
+            ? { ...card, bucket: 'done', needsDecision: false, reviewSinceAt: null, completedAt: now }
+            : card
+        )
+        return {
+          ok: true as const,
+          message: '已确认完成',
+          snapshot: await buildSnapshot(await loadStore(), await readSettings())
+        }
+      })
+      if (!outcome.ok) return outcome
+      await emitSnapshot(outcome.snapshot)
+      return outcome
+    }
+    const outcome = await serial(async () => {
+      const session = liveSessions.find((s) => s.id === id)
+      if (!session) return { ok: false as const, message: '该对话已关闭或不存在' }
+      if (session.rawState === 'blocked' || session.rawState === 'waiting') {
+        return { ok: false as const, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
+      }
+      const nextStore = markCardDone(await loadStore(), session, Date.now())
+      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const fullSettings = await readSettings()
+      const snapshot = await buildSnapshot(nextStore, fullSettings)
+      return { ok: true as const, message: '已确认完成', snapshot }
+    })
+    if (!outcome.ok) return outcome
+    await emitSnapshot(outcome.snapshot)
+    return outcome
+  })
+
+  orca.panels.handle('card.reopen', async ({ id }): Promise<ActionResult> => {
+    if (id.startsWith('botitem::')) {
+      return { ok: false, message: 'Bot Needs you 事项不进入历史归档，请在 Bot 对话中处理' }
+    }
+    if (isRunCardId(id)) {
+      const outcome = await serial(async () => {
+        await ensureRunStateLoaded()
+        const existingCard = lastRunCards.find((card) => card.id === id)
+        if (!existingCard) return { ok: false as const, message: '该工单已不存在，请刷新' }
+        const now = Date.now()
+        runStore = reopenRunCard(runStore, id, now)
+        try {
+          await persistRunStore()
+        } catch (err) {
+          return { ok: false as const, message: errorMessage(err, '保存工单状态失败') }
+        }
+        lastRunCards = lastRunCards.map((card) =>
+          card.id === id
+            ? {
+                ...card,
+                bucket: 'review',
+                completedAt: null,
+                reviewSinceAt: now,
+                needsDecision:
+                  card.ticketStatus === 'blocked' ||
+                  card.ticketStatus === 'failed' ||
+                  card.ticketStatus === 'overdue-pending' ||
+                  card.ticketStatus === 'unanswered'
+              }
+            : card
+        )
+        return {
+          ok: true as const,
+          message: '已移回待我审查',
+          snapshot: await buildSnapshot(await loadStore(), await readSettings())
+        }
+      })
+      if (!outcome.ok) return outcome
+      await emitSnapshot(outcome.snapshot)
+      return outcome
+    }
+    const outcome = await serial(async () => {
+      const session = liveSessions.find((s) => s.id === id)
+      if (!session) return { ok: false as const, message: '该对话已关闭或不存在' }
+      const nextStore = reopenCardToReview(await loadStore(), session, Date.now())
+      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const fullSettings = await readSettings()
+      const snapshot = await buildSnapshot(nextStore, fullSettings)
+      return { ok: true as const, message: '已移回待我审查', snapshot }
+    })
+    if (!outcome.ok) return outcome
+    await emitSnapshot(outcome.snapshot)
+    return outcome
+  })
+
+  // Keep `card.open` outside `serial()` so slow UI tab focus never blocks complete/reply/refresh actions.
+  orca.panels.handle('card.open', async ({ id }): Promise<ActionResult> => {
+    if (id.startsWith('botitem::')) {
+      await ensureRunStateLoaded()
+      let item = botItems.find((candidate) => candidate.id === id)
+      if (!item && (osaCli || botClient)) {
+        const settings = await readSettings()
+        await waitForRefresh(
+          startAuxRefresh({
+            hosts: selectHosts(
+              discoveredHosts.length ? discoveredHosts : [LOCAL_HOST_INFO],
+              settings.includeRemoteHosts
+            ),
+            settings,
+            forceRuns: true
+          }),
+          timing.boardGetWaitMs
+        )
+        item = botItems.find((candidate) => candidate.id === id)
+      }
+      if (!item) return { ok: false, message: '该 Bot 待确认事项已处理或不存在，请刷新看板' }
+      if (!item.botName || !item.chatId) {
+        return {
+          ok: false,
+          message: `未找到 Bot「${item.botName || '未知'}」的对话编号，请手动打开该 Bot 的对话处理`
+        }
+      }
+      const focused = await cli.focusBotChat(item.botName, item.chatId, item.host)
+      if (focused.ok) return { ok: true, message: '已打开 Bot 对话' }
+      return {
+        ok: false,
+        message: `未能自动打开 Bot「${item.botName}」的对话：${focused.error || '请手动打开'}；请在 Orca 中打开该 Bot 对话完成确认`
+      }
+    }
+    if (isRunCardId(id)) {
+      await ensureRunStateLoaded()
+      let card = lastRunCards.find((candidate) => candidate.id === id)
+      let descriptor = lastRunDescriptors.find((candidate) => candidate.id === id)
+      if (!card && !descriptor && osaCli) {
+        const settings = await readSettings()
+        await waitForRefresh(
+          startAuxRefresh({
+            hosts: selectHosts(
+              discoveredHosts.length ? discoveredHosts : [LOCAL_HOST_INFO],
+              settings.includeRemoteHosts
+            ),
+            settings,
+            forceRuns: true
+          }),
+          timing.boardGetWaitMs
+        )
+        card = lastRunCards.find((candidate) => candidate.id === id)
+        descriptor = lastRunDescriptors.find((candidate) => candidate.id === id)
+      }
+      const runId = card?.runId || descriptor?.runId
+      if (!runId) return { ok: false, message: '该工单不存在或已关闭' }
+      const host = resolveBoardHost(card?.env || descriptor?.host)
+      return openRunSelection(host, {
+        runId,
+        ...((card?.taskId || descriptor?.taskId) ? { taskId: card?.taskId || descriptor?.taskId } : {}),
+        ...((card?.dispatchId || descriptor?.dispatchId)
+          ? { dispatchId: card?.dispatchId || descriptor?.dispatchId }
+          : {}),
+        ...((card?.messageId || descriptor?.messageId)
+          ? { messageId: card?.messageId || descriptor?.messageId }
+          : {})
+      })
+    }
+    if (refreshedAt === 0) await waitForRefresh(startRefresh({}), timing.boardGetWaitMs)
+    const session = liveSessions.find((s) => s.id === id)
+    if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    return openSession(session)
   })
 
   orca.panels.handle('card.reply', async ({ id, text }): Promise<ActionResult> => {
+    if (id.startsWith('botitem::')) {
+      return { ok: false, message: 'Bot Needs you 事项请在 Bot 对话中回复确认' }
+    }
+    if (isRunCardId(id)) {
+      await ensureRunStateLoaded()
+      const card = lastRunCards.find((candidate) => candidate.id === id)
+      if (!card?.messageId || !card.runId) {
+        return { ok: false, message: '该工单不支持快捷回复，请打开详情查看执行者会话' }
+      }
+      return handleRunReply({
+        host: card.env,
+        runId: card.runId,
+        messageId: card.messageId,
+        text
+      })
+    }
     const original = liveSessions.find((s) => s.id === id)
     if (!original) return { ok: false, message: '该对话已关闭或不存在' }
     // The CLI send can be slow on a remote host; never hold the storage queue while it runs.
@@ -850,6 +2088,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('card.detail', async ({ id }) => {
+    if (id.startsWith('botitem::')) {
+      const item = botItems.find((candidate) => candidate.id === id)
+      if (!item) return { ok: false, text: '', error: '该 Bot 待确认事项已处理或不存在' }
+      const lines = [item.question.text || item.question.gist, item.description].filter(Boolean)
+      return { ok: true, text: lines.join('\n\n') }
+    }
+    if (isRunCardId(id)) {
+      const card = lastRunCards.find((candidate) => candidate.id === id)
+      if (!card) return { ok: false, text: '', error: '该工单已不存在' }
+      return { ok: true, text: card.replyPreview || '' }
+    }
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, text: '', error: '该对话已关闭或不存在' }
     return cli.readLatestReply(session)
@@ -857,13 +2106,16 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('refresh', async () => {
     const snap = await waitForRefresh(startRefresh({ forceRemote: true }), timing.boardGetWaitMs)
-    if (snap) return `待审查 ${snap.counts.review}，进行中 ${snap.counts.working}`
-    const current = await serial(async () => buildSnapshot(await loadStore()))
-    return `待审查 ${current.counts.review}，进行中 ${current.counts.working}`
+    const current =
+      snap ?? (await serial(async () => buildSnapshot(await loadStore())))
+    return `待审查 ${current.counts.review}，进行中 ${current.counts.working}${
+      current.runSummary && current.runSummary.urgent > 0 ? `，紧急 ${current.runSummary.urgent}` : ''
+    }`
   })
 
   const subAgent = orca.events.on('agent.status.changed', () => {
     scheduleRefresh()
+    scheduleEventScan()
   })
 
   const subWs = orca.events.on('workspace.changed', (ev) => {
@@ -873,9 +2125,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       void serial(async () => buildSnapshot(await loadStore())).then((snapshot) => emitSnapshot(snapshot))
     }
     scheduleRefresh()
+    scheduleEventScan()
   })
 
   const subSettings = orca.settings.onDidChange(() => {
+    void (async () => {
+      const settings = await readSettings()
+      if (!disposed) resetScanTimer(settings.queueScanEvery)
+    })()
     scheduleRefresh()
   })
 
@@ -886,6 +2143,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       startRefresh({})
     }, timing.pollIntervalMs)
   }
+
+  void (async () => {
+    const settings = await readSettings()
+    if (disposed) return
+    resetScanTimer(settings.queueScanEvery)
+    if (timing.initialRefresh && osaCli && settings.queueScanEvery !== 'off') {
+      startupScanTimer = setTimeout(() => {
+        startupScanTimer = null
+        if (!disposed) void enqueueScan('startup', false)
+      }, 1_500)
+    }
+  })()
 
   activeStop = () => {
     disposed = true
@@ -901,6 +2170,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (pollTimer) {
       clearInterval(pollTimer)
       pollTimer = null
+    }
+    if (scanTimer) {
+      clearInterval(scanTimer)
+      scanTimer = null
+    }
+    if (eventScanTimer) {
+      clearTimeout(eventScanTimer)
+      eventScanTimer = null
+    }
+    if (startupScanTimer) {
+      clearTimeout(startupScanTimer)
+      startupScanTimer = null
     }
     subAgent.dispose()
     subWs.dispose()

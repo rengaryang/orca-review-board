@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "review-board",
   "name": "对话审查看板",
-  "version": "0.1.0",
-  "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持本机与已配对 SSH/远端环境、Bot 对话、按主机/工作区筛选、快捷回复与底栏提醒，已完成模块默认隐藏。",
+  "version": "0.2.0",
+  "description": "把助手已回复的对话、Run/工单与 Bot Needs you 待确认事项留在「待我审查」中间态，直到你回复或手动确认完成；支持本机与已配对 SSH/远端环境、Bot 对话、Run/工单状态与消息、队列巡检通知、Doctor 自检、执行历史与分组搜索缓存。",
   "license": "MIT",
   "repository": "https://github.com/rengaryang/orca-review-board",
   "engines": {
@@ -97,7 +97,7 @@
       {
         "key": "includeBots",
         "title": "包含 Bot 对话",
-        "description": "通过 Orca Bot CLI 把 Bot 的主聊天与任务对话纳入同一待审队列；不支持 Bot 命令的环境会自动跳过。",
+        "description": "通过 Orca Bot CLI 把 Bot 的主聊天、任务对话与 Needs you 待确认事项纳入同一待审队列；不支持 Bot 命令的环境会自动跳过。",
         "type": "boolean",
         "default": true
       },
@@ -107,6 +107,48 @@
         "description": "当有对话回复完毕并自动进入「待我审查」时，弹出系统桌面通知。",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "queueScanEvery",
+        "title": "Run / 队列巡检间隔",
+        "description": "定时巡检 blocked 任务、待回复消息、到期 pending、failed 任务与无 Router 的 Run；每次只对新增问题发送提醒。",
+        "type": "string",
+        "default": "1h",
+        "enum": [
+          "off",
+          "15m",
+          "30m",
+          "1h",
+          "6h"
+        ],
+        "enumLabels": [
+          "关闭",
+          "15 分钟",
+          "30 分钟",
+          "1 小时",
+          "6 小时"
+        ]
+      },
+      {
+        "key": "notifyOnBlocked",
+        "title": "阻塞与待回复提醒",
+        "description": "出现 blocked 任务或等待回复的 question / escalation 消息时发送桌面通知。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnOverdue",
+        "title": "到期与无 Router 提醒",
+        "description": "pending 任务的复查日期已过，或 Run 没有绑定 Router 时发送通知。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnFailed",
+        "title": "失败任务提醒",
+        "description": "出现 failed 任务时发送通知。",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "seedExistingDoneOnFirstRun",

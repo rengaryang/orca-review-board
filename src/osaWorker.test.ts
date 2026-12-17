@@ -1,0 +1,675 @@
+import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { BoardHost, LiveSession } from './protocol'
+import { LOCAL_HOST_INFO, type HostDiscovery, type HostRead, type OrcaCliAdapter } from './orcaCli'
+import { OsaCli, type OsaRunJson, type OsaRunText } from './osaCli'
+import { BotNeedsYouClient, botItemCardId, type BotNeedsYouRunner } from './botNeedsYou'
+import * as workerModule from './worker'
+
+afterEach(() => {
+  workerModule.__setCliAdapterForTests(null)
+  workerModule.__setOsaCliForTests(null)
+  workerModule.__setBotNeedsYouClientForTests(null)
+  workerModule.__setRefreshTimingForTests(null)
+})
+
+function makeSession(id: string, overrides: Partial<LiveSession> = {}): LiveSession {
+  const scopeMatch = id.match(/^([^:]+)::(.+)$/)
+  const env = overrides.env ?? scopeMatch?.[1] ?? 'local'
+  const sessionId = overrides.sessionId ?? scopeMatch?.[2] ?? id
+  return {
+    id,
+    sessionId,
+    env,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'working',
+    worktreeId: 'wt-1',
+    workspace: '前端改版',
+    repo: 'web-client',
+    paneKey: 'p-1',
+    title: '首页导航改版',
+    lastAssistantMessage: '',
+    updatedAt: 1000,
+    activeChildCount: 0,
+    hasLiveParent: false,
+    ...overrides
+  }
+}
+
+interface MockCli extends OrcaCliAdapter {
+  focused: LiveSession[]
+  focusedBots: { botName: string; sessionId: string; env?: string }[]
+  setSessions(sessions: LiveSession[]): void
+}
+
+function makeMockCli(options: {
+  sessions?: LiveSession[]
+  discovery?: HostDiscovery
+  remote?: Record<string, (host: BoardHost) => HostRead | Promise<HostRead>>
+} = {}): MockCli {
+  let sessions = options.sessions ?? []
+  const focused: LiveSession[] = []
+  const focusedBots: { botName: string; sessionId: string; env?: string }[] = []
+  return {
+    focused,
+    focusedBots,
+    setSessions(next) {
+      sessions = next
+    },
+    async discoverHosts() {
+      return options.discovery ?? { hosts: [LOCAL_HOST_INFO], warnings: [] }
+    },
+    async listLocalSessions() {
+      return [...sessions]
+    },
+    async listRemoteSessions(host) {
+      const handler = options.remote?.[host.key]
+      if (handler) return handler(host)
+      return { host, ok: true, sessions: [] }
+    },
+    async focusSession(session) {
+      focused.push(session)
+      return { ok: true, message: `已打开 ${session.workspace}` }
+    },
+    async focusBotChat(botName, sessionId, env) {
+      focusedBots.push({ botName, sessionId, env })
+      return { ok: true }
+    },
+    async focusNativeChatTab() {
+      return { ok: true, via: 'tab' }
+    },
+    async sendReply() {
+      return { ok: true, message: '已发送回复' }
+    },
+    async readLatestReply() {
+      return { ok: true, text: '' }
+    }
+  }
+}
+
+function argValue(args: string[], flag: string): string | undefined {
+  const inline = args.find((arg) => arg.startsWith(`${flag}=`))
+  if (inline) return inline.slice(flag.length + 1)
+  const index = args.indexOf(flag)
+  return index >= 0 ? args[index + 1] : undefined
+}
+
+function commandOf(args: string[]): string {
+  if (['orchestration', 'worktree', 'project', 'agent', 'terminal'].includes(args[0] || '')) {
+    return `${args[0]} ${args[1] || ''}`
+  }
+  return args[0] || ''
+}
+
+interface FakeHostRuns {
+  runs: Record<string, any>[]
+  tasks: Record<string, Record<string, any>[]>
+  workers: Record<string, Record<string, any>[]>
+  messages: Record<string, any>[]
+  worktrees?: Record<string, any>[]
+  projects?: Record<string, any>[]
+  agents?: Record<string, any>[]
+}
+
+function makeOsaCliForTest(
+  hosts: Record<string, FakeHostRuns>,
+  options: { failEnv?: string; cliVersion?: string; runtimeVersion?: string } = {}
+): { cli: OsaCli; calls: string[][] } {
+  const calls: string[][] = []
+  const run: OsaRunJson = async (args) => {
+    calls.push([...args])
+    const env = argValue(args, '--environment') || 'local'
+    if (options.failEnv === env) return { ok: false, error: 'remote timeout' }
+    const data = hosts[env]
+    if (!data) return { ok: false, error: `unknown environment ${env}` }
+    const command = commandOf(args)
+    if (command === 'orchestration run-list') return { ok: true, result: { runs: data.runs, nextCursor: '' } }
+    if (command === 'orchestration run-show') {
+      const found = data.runs.find((candidate) => candidate.id === argValue(args, '--id'))
+      return found ? { ok: true, result: { run: found } } : { ok: false, error: 'run not found' }
+    }
+    if (command === 'orchestration task-list') {
+      const runId = argValue(args, '--run') || ''
+      return { ok: true, result: { tasks: data.tasks[runId] || [] } }
+    }
+    if (command === 'orchestration worker-list') {
+      const runId = argValue(args, '--run') || ''
+      return { ok: true, result: { workers: data.workers[runId] || [], page: { nextCursor: '' } } }
+    }
+    if (command === 'orchestration worker-show') {
+      const dispatch = argValue(args, '--dispatch') || ''
+      return {
+        ok: true,
+        result: {
+          dispatch: { id: dispatch, dispatchedAt: '2026-12-17 03:00:00' },
+          worker: { dispatchId: dispatch, agentTerminalHandle: 'term_x', state: 'succeeded', worktreeId: 'wt-1' }
+        }
+      }
+    }
+    if (command === 'orchestration worker-read') {
+      return {
+        ok: true,
+        result: {
+          source: 'transcript',
+          contentComplete: false,
+          cursor: 'cursor_next',
+          transcript: {
+            messages: [
+              { role: 'user', blocks: [{ type: 'text', text: '任务输入' }] },
+              { role: 'assistant', blocks: [{ type: 'text', text: '执行结果' }] }
+            ]
+          }
+        }
+      }
+    }
+    if (command === 'orchestration inbox') return { ok: true, result: { messages: data.messages } }
+    if (command === 'orchestration reply') return { ok: true, result: { messageId: 'msg_reply' } }
+    if (command === 'orchestration send') return { ok: true, result: { messageId: 'msg_reassess' } }
+    if (command === 'worktree list') return { ok: true, result: { worktrees: data.worktrees || [] } }
+    if (command === 'project list') return { ok: true, result: { projects: data.projects || [] } }
+    if (command === 'terminal list') return { ok: true, result: { terminals: [] } }
+    if (command === 'terminal show') {
+      return { ok: true, result: { terminal: { handle: argValue(args, '--terminal'), worktreeId: 'wt-1', agentIdentity: 'codex' } } }
+    }
+    if (command === 'agent installed') return { ok: true, result: { agents: data.agents || [] } }
+    if (command === 'status') {
+      return { ok: true, result: { runtime: { reachable: true, appVersion: options.runtimeVersion || '1.4.312' } } }
+    }
+    return { ok: false, error: `unexpected ${command}` }
+  }
+  const runText: OsaRunText = async () => ({
+    ok: true,
+    stdout: `Orca CLI ${options.cliVersion || '1.4.312'}\n`
+  })
+  return { cli: new OsaCli({ run, runText, cacheTtlMs: 0 }), calls }
+}
+
+function sampleOsaHosts(): Record<string, FakeHostRuns> {
+  return {
+    local: {
+      runs: [
+        {
+          id: 'run_1',
+          objective: '登录修复',
+          coordinator_handle: 'orca_session_id:router_1',
+          project: 'project_1',
+          updated_at: '2026-12-17 03:00:00'
+        },
+        {
+          id: 'run_2',
+          objective: '发布检查',
+          coordinator_handle: null,
+          updated_at: '2026-12-17 02:00:00'
+        }
+      ],
+      tasks: {
+        run_1: [
+          {
+            id: 'task_b',
+            run_id: 'run_1',
+            task_title: '合并登录修复',
+            status: 'blocked',
+            spec: '完整 spec',
+            deps: '[]',
+            result: '{"body":"问题：是否合并？"}',
+            dispatch_id: 'ctx_b',
+            updated_at: '2026-12-17 03:10:00'
+          }
+        ],
+        run_2: [
+          {
+            id: 'task_p',
+            run_id: 'run_2',
+            task_title: '等待复查',
+            status: 'pending',
+            deps: '[]',
+            result: '{"body":"复查：2020-01-01"}',
+            updated_at: '2026-12-17 02:00:00'
+          }
+        ]
+      },
+      workers: {
+        run_1: [
+          {
+            dispatchId: 'ctx_b',
+            taskId: 'task_b',
+            projection: {
+              outcome: 'in_progress',
+              liveness: { verdict: 'live' },
+              stage: { activity: 'working' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-1' }
+            },
+            agentTerminalHandle: 'term_b',
+            terminalState: 'active'
+          }
+        ],
+        run_2: []
+      },
+      messages: [
+        {
+          id: 'msg_1',
+          run_id: 'run_1',
+          from_handle: 'structworker_b',
+          to_handle: 'run:run_1',
+          type: 'question',
+          subject: '确认合并',
+          body: '是否合并？',
+          payload: JSON.stringify({ taskId: 'task_b', dispatchId: 'ctx_b' }),
+          read: 0,
+          delivered_at: '2026-12-17 03:11:00',
+          created_at: '2026-12-17 03:11:00'
+        },
+        {
+          id: 'msg_2',
+          run_id: 'run_1',
+          from_handle: 'structworker_b',
+          to_handle: 'run:run_1',
+          type: 'question',
+          subject: '追加确认',
+          body: '需要追加确认吗？',
+          payload: JSON.stringify({ taskId: 'task_b', dispatchId: 'ctx_b' }),
+          read: 1,
+          delivered_at: '2026-12-17 03:12:00',
+          created_at: '2026-12-17 03:12:00'
+        }
+      ],
+      worktrees: [{ id: 'wt-1', displayName: '前端改版', path: '/repo', projectId: 'project_1' }],
+      projects: [{ id: 'project_1', displayName: 'Acme' }],
+      agents: [{ id: 'codex', name: 'Codex', default: true }]
+    },
+    cndev: {
+      runs: [
+        {
+          id: 'run_r',
+          objective: '远端构建',
+          coordinator_handle: 'orca_session_id:router_remote',
+          updated_at: '2026-12-17 01:00:00'
+        }
+      ],
+      tasks: {
+        run_r: [
+          {
+            id: 'task_f',
+            run_id: 'run_r',
+            task_title: '远端失败任务',
+            status: 'failed',
+            deps: '[]',
+            result: '{"body":"构建失败"}',
+            updated_at: '2026-12-17 01:00:00'
+          }
+        ]
+      },
+      workers: { run_r: [] },
+      messages: [],
+      agents: [{ id: 'omp', name: 'OMP', default: true }]
+    }
+  }
+}
+
+test('Run/ticket cards integrate with three-state review, detail, actions, scan dedupe and doctor', async () => {
+  const cndevHost: BoardHost = {
+    key: 'cndev',
+    name: 'cndev',
+    kind: 'remote',
+    id: 'env-cndev',
+    sshTarget: 'cndev-ssh',
+    sshConnected: true
+  }
+  const cli = makeMockCli({
+    sessions: [makeSession('local::s1', { rawState: 'working', title: '本机会话' })],
+    discovery: { hosts: [LOCAL_HOST_INFO, cndevHost], warnings: [] }
+  })
+  const hosts = sampleOsaHosts()
+  const { cli: osaCli, calls: osaCalls } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'wt-1', branch: '', displayName: '前端改版', terminals: [] },
+      'workspace.list': {
+        workspaces: [
+          { id: 'wt-1', kind: 'worktree', name: '前端改版', project: 'Acme', path: '/repo', branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true },
+      'terminal.focus': { focused: true }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.error, null)
+  const blockedCard = snap.cards.find((card) => card.taskId === 'task_b')!
+  assert.ok(blockedCard)
+  assert.equal(blockedCard.source, 'task')
+  assert.equal(blockedCard.bucket, 'review')
+  assert.equal(blockedCard.needsDecision, true)
+  assert.equal(blockedCard.env, 'local')
+  assert.equal(blockedCard.runId, 'run_1')
+  const msgCard = snap.cards.find((card) => card.messageId === 'msg_1')!
+  assert.equal(msgCard.source, 'message')
+  assert.equal(msgCard.bucket, 'review')
+  assert.equal(msgCard.unread, true)
+  const overdueCard = snap.cards.find((card) => card.taskId === 'task_p')!
+  assert.equal(overdueCard.ticketStatus, 'overdue-pending')
+  assert.equal(overdueCard.overdue, true)
+  const remoteCard = snap.cards.find((card) => card.taskId === 'task_f')!
+  assert.equal(remoteCard.env, 'cndev')
+  assert.equal(remoteCard.bucket, 'review')
+  assert.equal(snap.cards.some((card) => card.ticketStatus === 'no-router'), true)
+  assert.ok((snap.runSummary?.urgent || 0) >= 2)
+
+  assert.ok(osaCalls.some((args) => argValue(args, '--environment') === 'cndev'))
+  assert.ok(osaCalls.some((args) => commandOf(args) === 'orchestration run-list' && !args.includes('--environment')))
+
+  const detail = await worker.request('runs.detail', { host: 'local', runId: 'run_1', taskId: 'task_b' })
+  assert.equal(detail.spec, '完整 spec')
+  assert.equal(detail.result, '问题：是否合并？')
+  assert.match(detail.text, /任务输入/)
+  assert.equal(detail.messages.length, 2)
+  assert.equal(detail.messages.find((message) => message.id === 'msg_1')?.delivered, true)
+  const afterDetail = await worker.request('board.get', {})
+  assert.equal(afterDetail.cards.find((card) => card.id === blockedCard.id)?.bucket, 'review')
+
+  const completed = await worker.request('card.complete', { id: blockedCard.id })
+  assert.equal(completed.ok, true)
+  assert.equal(completed.snapshot?.cards.find((card) => card.id === blockedCard.id)?.bucket, 'done')
+  const reopened = await worker.request('card.reopen', { id: blockedCard.id })
+  assert.equal(reopened.ok, true)
+  assert.equal(reopened.snapshot?.cards.find((card) => card.id === blockedCard.id)?.bucket, 'review')
+
+  const reply = await worker.request('runs.action', {
+    host: 'local',
+    runId: 'run_1',
+    messageId: 'msg_1',
+    kind: 'reply',
+    text: '可以合并'
+  })
+  assert.equal(reply.ok, true)
+  const replyCall = osaCalls.find((args) => commandOf(args) === 'orchestration reply')!
+  assert.equal(argValue(replyCall, '--id'), 'msg_1')
+  assert.equal(argValue(replyCall, '--body'), '可以合并')
+  assert.equal(reply.snapshot?.cards.find((card) => card.id === msgCard.id)?.bucket, 'done')
+
+  const reassess = await worker.request('runs.action', {
+    host: 'local',
+    runId: 'run_1',
+    taskId: 'task_b',
+    kind: 'reassess'
+  })
+  assert.equal(reassess.ok, true)
+  assert.match(reassess.receipt || '', /msg_reassess/)
+  const sendCall = osaCalls.find((args) => commandOf(args) === 'orchestration send')!
+  assert.equal(argValue(sendCall, '--run'), 'run_1')
+  assert.equal(argValue(sendCall, '--to'), 'run:run_1')
+
+  const opened = await worker.request('runs.action', {
+    host: 'local',
+    runId: 'run_1',
+    taskId: 'task_b',
+    kind: 'open'
+  })
+  assert.equal(opened.ok, true)
+
+  const scan1 = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan1.ok, true)
+  assert.equal(scan1.summary.blocked, 1)
+  assert.equal(scan1.summary.failed, 1)
+  assert.equal(scan1.summary.overduePending, 1)
+  assert.equal(scan1.summary.unanswered, 1)
+  assert.equal(scan1.summary.noRouter, 1)
+  assert.equal(scan1.notificationCount, 0)
+  assert.equal(host.callsOf('notifications.show').length, 0)
+
+  const scan2 = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan2.notificationCount, 0)
+  assert.equal(host.callsOf('notifications.show').length, 0)
+
+  hosts.local.tasks.run_1.push({
+    id: 'task_b2',
+    run_id: 'run_1',
+    task_title: '新的阻塞任务',
+    status: 'blocked',
+    deps: '[]',
+    result: '{"body":"问题：新问题？"}',
+    updated_at: '2026-12-17 03:30:00'
+  })
+  const scan3 = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan3.summary.blocked, 2)
+  assert.equal(scan3.notificationCount, 1)
+  assert.equal(host.callsOf('notifications.show').length, 1)
+
+  const doctor = await worker.request('runs.doctor', { force: true })
+  assert.equal(doctor.cliVersion, '1.4.312')
+  assert.equal(doctor.runtimeVersion, '1.4.312')
+  assert.equal(doctor.manifest.version, '0.2.0')
+  assert.equal(doctor.manifest.compatible, true)
+  assert.equal(doctor.contractOk, true)
+  assert.equal(doctor.storage.schemaVersion, 1)
+  assert.equal(doctor.storage.readOnly, false)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('one failing remote Run host degrades with a warning while local continues', async () => {
+  const cndevHost: BoardHost = {
+    key: 'cndev',
+    name: 'cndev',
+    kind: 'remote',
+    id: 'env-cndev',
+    sshTarget: 'cndev-ssh',
+    sshConnected: true
+  }
+  const cli = makeMockCli({
+    sessions: [makeSession('local::s1', { rawState: 'working', title: '本机会话' })],
+    discovery: { hosts: [LOCAL_HOST_INFO, cndevHost], warnings: [] }
+  })
+  const { cli: osaCli } = makeOsaCliForTest(sampleOsaHosts(), { failEnv: 'cndev' })
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.error, null)
+  assert.ok(snap.cards.some((card) => card.taskId === 'task_b'))
+  assert.equal(snap.cards.some((card) => card.taskId === 'task_f'), false)
+  assert.ok(snap.warnings.some((warning) => warning.includes('cndev') && warning.includes('remote timeout')))
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('old CLI/runtime fails Doctor manifest compatibility check', async () => {
+  const cli = makeMockCli({ sessions: [makeSession('local::s1')] })
+  const { cli: osaCli } = makeOsaCliForTest(sampleOsaHosts(), { cliVersion: '1.4.200', runtimeVersion: '1.4.200' })
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const report = await worker.request('runs.doctor', { force: true })
+  assert.equal(report.ok, false)
+  assert.equal(report.manifest.compatible, false)
+  assert.ok(report.errors.some((error) => error.includes('不满足 manifest engines')))
+  await worker.deactivate()
+})
+
+function rawBotItem(number: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    number,
+    title: `待确认 ${number}`,
+    description: `这是第 ${number} 项待确认事项的完整说明。`,
+    status: 'needs_you',
+    chat: {
+      id: `chat-${number}`,
+      kind: number === 60 ? 'home' : 'task',
+      title: number === 60 ? 'Home' : `对话 ${number}`
+    },
+    question: {
+      eventId: `e${number}`,
+      text: `是否执行第 ${number} 项？`,
+      gist: `执行 ${number}？`,
+      decisions: [
+        {
+          question: `是否执行 ${number}？`,
+          replies: [
+            { label: '执行', recommended: true },
+            { label: '稍后', recommended: false }
+          ]
+        }
+      ]
+    },
+    owner: { name: 'mac-work' },
+    assignee: { name: 'mac-work' },
+    lastActivityAt: 1797000000000 + number,
+    updatedAt: 1797000000000 + number,
+    createdAt: 1797000000000,
+    links: [{ kind: 'pr', ref: 'rengaryang/orca-review-board#3', title: 'PR #3' }],
+    ...overrides
+  }
+}
+
+test('Bot Needs you items appear ephemerally, route remote hosts, open chats and dedupe notifications', async () => {
+  const cndevHost: BoardHost = {
+    key: 'cndev',
+    name: 'cndev',
+    kind: 'remote',
+    id: 'env-cndev',
+    sshTarget: 'cndev-ssh',
+    sshConnected: true
+  }
+  const cli = makeMockCli({
+    sessions: [],
+    discovery: { hosts: [LOCAL_HOST_INFO, cndevHost], warnings: [] }
+  })
+  const botState = {
+    mac: [rawBotItem(60)] as Record<string, unknown>[],
+    cndev: [rawBotItem(61, { chat: { id: 'chat-remote-61', kind: 'task', title: '远端对话' } })] as Record<string, unknown>[],
+    fail: new Set<string>(['broken-bot'])
+  }
+  const botCalls: string[][] = []
+  const runner: BotNeedsYouRunner = async (args) => {
+    botCalls.push([...args])
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return {
+        ok: true,
+        result: {
+          bots: [
+            { name: 'mac-work', agent: 'codex' },
+            { name: 'cndev-work', agent: 'omp', server: { on: 'cndev' } },
+            { name: 'broken-bot', agent: 'omp', server: { on: 'homelab' } }
+          ]
+        }
+      }
+    }
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+      const bot = argValue(args, '--bot') || ''
+      if (botState.fail.has(bot)) return { ok: false, error: `No bot named ${bot}` }
+      const items = bot === 'mac-work' ? botState.mac : bot === 'cndev-work' ? botState.cndev : []
+      return { ok: true, result: { items } }
+    }
+    return { ok: false, error: `unexpected ${args.join(' ')}` }
+  }
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setBotNeedsYouClientForTests(new BotNeedsYouClient({ run: runner, cacheTtlMs: 0 }))
+
+  const host = mockHost({ settings: { notifyOnReviewReady: true } })
+  const worker = await mountWorker(workerModule, { host })
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.error, null)
+  const localCard = snap.cards.find(
+    (card) => card.id === botItemCardId({ host: 'local', botName: 'mac-work', number: 60 })
+  )!
+  assert.ok(localCard)
+  assert.equal(localCard.source, 'bot-item')
+  assert.equal(localCard.bucket, 'review')
+  assert.equal(localCard.env, 'local')
+  assert.equal(localCard.botName, 'mac-work')
+  assert.equal(localCard.questionText, '是否执行第 60 项？')
+  assert.equal(localCard.questionDecisions?.[0].replies[0].recommended, true)
+  assert.equal(localCard.itemChatId, 'chat-60')
+  const remoteCard = snap.cards.find(
+    (card) => card.id === botItemCardId({ host: 'cndev', botName: 'cndev-work', number: 61 })
+  )!
+  assert.ok(remoteCard)
+  assert.equal(remoteCard.env, 'cndev')
+  assert.equal(snap.counts.review, 2)
+  assert.equal(snap.botNeedsYou?.count, 2)
+  assert.ok((snap.runSummary?.urgent || 0) >= 2)
+  assert.ok(snap.warnings.some((warning) => warning.includes('broken-bot')))
+  assert.ok(
+    botCalls.some(
+      (args) =>
+        args[1] === 'item' &&
+        argValue(args, '--bot') === 'cndev-work' &&
+        argValue(args, '--environment') === 'cndev'
+    )
+  )
+  assert.equal(
+    botCalls.some(
+      (args) => args[1] === 'item' && argValue(args, '--bot') === 'mac-work' && args.includes('--environment')
+    ),
+    false
+  )
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  assert.ok(
+    host.callsOf('statusBar.update').some((call) => JSON.stringify(call).includes('Bot 待确认'))
+  )
+
+  const openedLocal = await worker.request('card.open', { id: localCard.id })
+  assert.equal(openedLocal.ok, true)
+  assert.deepEqual(cli.focusedBots[0], { botName: 'mac-work', sessionId: 'chat-60', env: 'local' })
+  const openedRemote = await worker.request('card.open', { id: remoteCard.id })
+  assert.equal(openedRemote.ok, true)
+  assert.deepEqual(cli.focusedBots[1], { botName: 'cndev-work', sessionId: 'chat-remote-61', env: 'cndev' })
+  const afterOpen = await worker.request('board.get', {})
+  assert.equal(afterOpen.cards.some((card) => card.id === localCard.id), true)
+
+  botState.mac = [rawBotItem(62)]
+  const refreshed = await worker.request('board.get', { refresh: true })
+  assert.equal(refreshed.cards.some((card) => card.id === localCard.id), false)
+  assert.equal(
+    refreshed.cards.some(
+      (card) => card.id === botItemCardId({ host: 'local', botName: 'mac-work', number: 62 })
+    ),
+    true
+  )
+  assert.equal(refreshed.counts.review, 2)
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  const notice = host.callsOf('notifications.show')[0] as { title?: string; body?: string }
+  assert.match(notice.title || '', /mac-work/)
+  assert.match(notice.body || '', /执行 62/)
+
+  const again = await worker.request('board.get', { refresh: true })
+  assert.equal(again.cards.some((card) => card.itemNumber === 62), true)
+  assert.equal(host.callsOf('notifications.show').length, 1)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('bot chat open failure returns a clear message without clearing the item', async () => {
+  const cli = makeMockCli({ sessions: [] })
+  cli.focusBotChat = async () => ({ ok: false, error: 'chat closed' })
+  const runner: BotNeedsYouRunner = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return { ok: true, result: { bots: [{ name: 'mac-work', agent: 'codex' }] } }
+    }
+    return { ok: true, result: { items: [rawBotItem(60)] } }
+  }
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setBotNeedsYouClientForTests(new BotNeedsYouClient({ run: runner, cacheTtlMs: 0 }))
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const snap = await worker.request('board.get', { refresh: true })
+  const card = snap.cards.find((item) => item.source === 'bot-item')!
+  const opened = await worker.request('card.open', { id: card.id })
+  assert.equal(opened.ok, false)
+  assert.match(opened.message || '', /未能自动打开 Bot「mac-work」的对话/)
+  assert.match(opened.message || '', /chat closed/)
+  const after = await worker.request('board.get', {})
+  assert.equal(after.cards.some((item) => item.id === card.id), true)
+  await worker.deactivate()
+})

@@ -1,4 +1,6 @@
 // Panel <-> Worker typed RPC and push-event contract.
+import type { DoctorReport, QueueScanEvery, RunDetail, RunBoardSnapshot, ScanResult } from './osaProtocol'
+
 export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type ReviewBucket = 'review' | 'working' | 'done'
 export type WorkspaceScopeSetting = 'all' | 'focused'
@@ -114,7 +116,9 @@ export interface BoardHost {
 
 export interface ReviewCard {
   id: string
-  kind: 'chat' | 'terminal'
+  kind: 'chat' | 'terminal' | 'task' | 'message' | 'run' | 'bot-item'
+  /** Where this card came from; session cards omit it (default `session`). */
+  source?: 'session' | 'task' | 'message' | 'run' | 'bot-item'
   agent: string
   rawState: RawAgentState
   bucket: ReviewBucket
@@ -137,6 +141,52 @@ export interface ReviewCard {
   updatedAt: number
   reviewSinceAt: number | null
   completedAt: number | null
+  /** Run / ticket fields (present on cards derived from Orca orchestration Runs). */
+  runId?: string
+  runName?: string
+  taskId?: string
+  messageId?: string
+  dispatchId?: string
+  project?: string
+  projectName?: string
+  ticketStatus?: string
+  taskStatus?: string
+  blockedQuestion?: string
+  reviewDate?: string
+  overdue?: boolean
+  dependencies?: string[]
+  canReassess?: boolean
+  unread?: boolean
+  messageType?: string
+  spec?: string
+  result?: string
+  workerTerminal?: string
+  /** Bot "Needs you" item fields (ephemeral; disappears when the item is no longer needs_you). */
+  botName?: string
+  itemNumber?: number
+  questionText?: string
+  questionGist?: string
+  questionEventId?: string
+  questionDecisions?: BotDecisionView[]
+  itemDescription?: string
+  itemStatus?: string
+  itemChatId?: string
+  itemChatKind?: string
+  itemChatTitle?: string
+  itemOwner?: string
+  itemLinks?: { kind?: string; ref?: string; title?: string }[]
+}
+
+export interface BotDecisionReplyView {
+  label: string
+  detail?: string
+  recommended: boolean
+}
+
+export interface BotDecisionView {
+  question: string
+  multi?: boolean
+  replies: BotDecisionReplyView[]
 }
 
 export interface WorkspaceOption {
@@ -166,6 +216,55 @@ export interface BoardSettingsView {
   includeRemoteHosts: boolean
   includeBots: boolean
   hiddenWorkspaces: string[]
+  queueScanEvery: QueueScanEvery
+  notifyOnBlocked: boolean
+  notifyOnOverdue: boolean
+  notifyOnFailed: boolean
+}
+
+export interface RunBoardSummary {
+  totalRuns: number
+  activeTasks: number
+  completedTasks: number
+  blockedTasks: number
+  failedTasks: number
+  overduePendingTasks: number
+  unansweredMessages: number
+  noRouterRuns: number
+  urgent: number
+  todo: number
+  truncated: boolean
+  omittedRuns: number
+  omittedTasks: number
+  omittedMessages: number
+  omittedWorkspaces: number
+  warnings: string[]
+}
+
+export interface ScanStatusView {
+  ok: boolean
+  scannedAt: string
+  summary: {
+    blocked: number
+    unanswered: number
+    overduePending: number
+    failed: number
+    noRouter: number
+    total: number
+    itemsTruncated: boolean
+  }
+  notificationCount: number
+  error?: string
+  warnings: string[]
+}
+
+export interface DoctorStatusView {
+  ok: boolean
+  checkedAt: string
+  cliVersion: string
+  runtimeVersion: string
+  errors: string[]
+  warnings: string[]
 }
 
 export interface BoardSnapshot {
@@ -181,6 +280,16 @@ export interface BoardSnapshot {
     working: number
     done: number
   }
+  /** Summary of Run / ticket state; full detail is fetched by `runs.list` on demand. */
+  runSummary?: RunBoardSummary
+  /** Bot "Needs you" summary (ephemeral, sourced from bot item lists). */
+  botNeedsYou?: {
+    count: number
+    bots: number
+    warnings: string[]
+  }
+  scan?: ScanStatusView | null
+  doctor?: DoctorStatusView | null
   refreshedAt: number
   error: string | null
 }
@@ -189,6 +298,7 @@ export interface ActionResult {
   ok: boolean
   message?: string
   snapshot?: BoardSnapshot
+  receipt?: string
 }
 
 export interface ReplyDetailResult {
@@ -223,8 +333,38 @@ declare module 'orca' {
       input: { id: string }
       output: ReplyDetailResult
     }
+    'runs.list': {
+      input: { limit?: number; force?: boolean; query?: string; priorityRunIds?: string[] } | undefined
+      output: RunBoardSnapshot
+    }
+    'runs.detail': {
+      input: { host?: string; runId: string; taskId?: string; dispatchId?: string; messageId?: string; cursor?: string; history?: boolean }
+      output: RunDetail
+    }
+    'runs.action': {
+      input: {
+        host?: string
+        runId: string
+        taskId?: string
+        dispatchId?: string
+        messageId?: string
+        kind: 'open' | 'reassess' | 'reply'
+        text?: string
+      }
+      output: ActionResult
+    }
+    'runs.scan': {
+      input: { reason?: 'manual' | 'scheduled' | 'event' | 'startup'; force?: boolean } | undefined
+      output: ScanResult
+    }
+    'runs.doctor': {
+      input: { force?: boolean } | undefined
+      output: DoctorReport
+    }
   }
   interface PluginPanelEvents {
     'board.changed': BoardSnapshot
+    'runs.scan.done': ScanResult
+    'runs.doctor.done': DoctorReport
   }
 }
