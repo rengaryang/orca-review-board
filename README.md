@@ -1,85 +1,126 @@
-# Orca 对话审查看板（Review Board for Orca）
+# Orca 对话审查看板（Review Board for Orca） v0.2.0
 
-在 Orca 里同时跑 5 到 10 个 Agent 对话和编排子任务时，原生的完成状态只有一个绿勾：点进去看一眼未读就没了，或者刚切去别的工作区就忘了哪几个回复还没验收。
+在 Orca 里同时跑多个 Agent 对话、编排子任务、Run/工单和 Bot 时，原生的完成状态只有一个绿勾：点进去看一眼未读就没了，或者刚切去别的工作区就忘了哪几个回复、阻塞工单或 Bot 待确认事项还没处理。
 
-**对话审查看板** 是一个纯本地运行的 Orca 原生插件，在右侧栏和底栏为你增加一个持久化的「待我审查」中间态，把真正需要你本人拍板或验收的对话干净地收拢到一起。它同时支持本机与已配对的 SSH/远端 Orca 环境，以及 Bot 的主聊天和任务对话。
+**对话审查看板** 是一个纯本地运行的 Orca 原生插件，在右侧栏和底栏为你增加持久化的「待我审查 / 需要你确认」队列，把真正需要你本人拍板或验收的内容干净地收拢到一起。它同时支持本机与已配对的 SSH/远端 Orca 环境、Bot 对话、Run/工单、Bot Needs you 待确认事项、队列巡检与 Doctor 自检。
 
-## 为什么用起来顺手
+## 核心能力
 
-1. **三态分离，点开看也不误消**
-   - **进行中**：正在运行，或正在等待下游子任务收尾的对话。
-   - **待我审查**：助手回复完成，或遇到权限/决策阻塞（标红置顶「需你拍板」）时自动进入。无论点进去看多少次、重启 Orca，只要你没回复也没手动点「确认完成」，卡片就会一直留在队列里。
-   - **已完成**：手动点「确认完成」后归档，默认完全隐藏，保持右侧栏零噪音（可在插件设置中随时打开查看或移回待审）。
-2. **听得懂 Orca 多层编排，谁派的活归谁审**
-   - 自动解析 `orca_session_id:`、`bot:`、`run:`、`structworker_`、`dispatch:` 及 `agent launch` 委托关系。
-   - 凡是 Bot 或主控派出去、完工后回传给上游的子会话，自动归由上游主控审查，不再把你的「待我审查」刷屏。
-   - 自动识别 Bot 列表与 Bot 聊天（含没有打开标签页的隐藏/已关闭对话），并过滤 Bot 之间的 delegated/agent mail 往返，避免刷屏。
-   - 凡是主控下面还有活跃子任务（支持跨多层多跳传播），主控会一直停在「进行中（等 N 个子任务）」，等全部子任务收口并吐出最终总结后，才一次性进入「待我审查」。
-   - 如果你在某个常驻会话里亲自提了问，中途被其他 Agent 插队发消息，看板会严格保留你的直接提问，绝不误吞。
-3. **一步直达，也能在侧栏直接看完、直接回**
-   - 点击「去查看」直接跳进对应工作区的目标对话标签页或 Bot 对话；已配对远端环境通过 `--environment` 自动路由到正确主机。
-   - 点击「看全文」在右侧栏直接展开 Markdown 完整回复；点击「回复」原地发出追问，状态立刻切回「进行中」。
-   - 底部状态栏实时显示待审查与进行中数量，点击或按 `Cmd+Option+R`（Windows/Linux 为 `Ctrl+Alt+R`）随时呼出或收起。
-4. **本机与已配对的 SSH/远端环境一屏统览**
-   - 通过 Orca CLI（`orca host list` / `orca environment list`）自动发现本机与已配对的远端 Orca 环境，把远端会话合入同一个待审队列。
-   - 卡片标明所属主机/环境，支持按主机筛选；同一会话 ID 在不同主机间保持独立审查记录，互不覆盖。
-   - 某台主机 SSH 隧道未连接或读取失败时只显示告警，其余主机与本机看板继续正常展示。
+### 1. 对话三态：进行中 / 待我审查 / 已完成
 
-## 安装方式（无需 npx，无需手动编译）
+- **进行中**：正在运行，或正在等待下游子任务收尾的对话与 Run 工单。
+- **待我审查**：助手回复完成、遇到权限/决策阻塞（标红置顶「需你拍板」）、Run 工单阻塞/失败/到期复查、待回复消息，以及 Bot 提示给 owner 的 `Needs you` 待确认事项。
+- **已完成**：手动点「确认完成」后归档，默认完全隐藏，保持右侧栏零噪音（可在插件设置中随时打开查看或移回待审）。
+- 无论点开看多少次、展开详情或打开工作区，只要没回复也没手动确认完成，卡片不会消失。
+- 首次启用时历史已完成内容静默归档，避免旧对话/已处理工单刷屏；新回复或新问题仍会自动进入待审。
 
-要求 Orca 版本 `>= 1.4.248`。不需要跑 `npx` 或 `npm install`，Orca 原生内置插件安装与即时编译：
+### 2. Run / 工单模型
 
-### 方式一：直接在 Orca 里跟任意 Agent 说一句话（最省事）
+通过 Orca CLI 只读读取本机与已配对远端环境（`--environment`）的编排数据：
 
-打开任意 Orca 对话框，直接发送：
+`orca orchestration run-list --limit ... --full`、`task-list --run <id> --full`、`worker-list --run <id> --full`、`worker-show`、`worker-read`、`inbox --full`，以及 `worktree list` / `project list` / `agent installed`。
+
+- 工单状态：`blocked`（提取 `blockedQuestion`，兼容 `问题：` 规则）、`ready`、`pending`（解析 `复查：YYYY-MM-DD` 并高亮过期）、`failed`、`dispatched`、`cancelled`、`completed`。
+- 未完成依赖直接展示；已完成工单按 Run / 项目 / 工作区 / Agent 分组统计。
+- 需要处理的卡片进入统一「待我审查」队列，支持手动确认完成、移回待审、回复待处理消息；消息可处理判定综合 `read`、回复关系（线程/方向/时间）、任务与 Run 终态、本地确认状态，不只看 `thread_id`。
+- 详情面板可看：完整 spec / result、执行者最近会话输出与 `worker-read` 历史分页、Router/Executor 往来消息（已读/未读、已送达/待送达、已回复/待回复与正文）。
+- 动作：打开工作区/执行者会话、查看详情、交给 Router 重新判断（固定 `orca orchestration send` question，发送前校验 `coordinator_handle`）；不会自动发送任何测试消息。
+- 单主机读取失败只显示告警，其余主机、本机看板继续工作。
+
+### 3. Bot Needs you 待确认事项
+
+- 通过 `orca bot list --json` 发现本机与远端 Bot（远端 Bot 以 `server.on` 归属配对环境）。
+- 逐 Bot 调用 `orca bot item list --bot <name> --status needs_you --json`，远端自动追加 `--environment <env>`；单个 Bot 失败只告警，不影响其他 Bot。
+- 只展示 `status === needs_you`（兼容 `needs-you`）且带 `question` 的 item：显示 Bot 名、item 标题、问题摘要/全文、选项（标出推荐项）、归属主机与时间。
+- 在「待我审查 / Needs you」区域置顶展示并计入待审计数与状态栏，支持按主机筛选。
+- 点击「去处理」调用 `orca bot chats open --chat=<chat.id> --bot=<name>`（远端带 `--environment`）打开对应 Bot 对话（兼容 Home Chat 与普通对话）；失败给出明确提示。
+- 在 Bot 对话中回答/处理后，下一次刷新自动消失，不保留历史噪音，也不重复展示同一 item。
+- 新出现 Needs you 时可复用「进入待审查时桌面提醒」发送通知，并按 `item + question.eventId` 去重。
+
+### 4. 队列巡检与桌面通知
+
+- 定时/手动巡检 blocked、待回复消息（unanswered）、到期 pending（overdue pending）、failed、无 Router 的 Run。
+- 记录最近扫描时间、结果与摘要；面板提供「立即扫描」按钮。
+- 桌面通知按分类与 item 指纹去重：同样的问题不会重复提醒；首次扫描静默建立基线，之后只对新增问题提醒。
+- 设置项支持巡检间隔：`off` / `15m` / `30m` / `1h` / `6h`；底栏显示待办/紧急计数与详细提示。
+
+### 5. Doctor 自检
+
+- 检查 Orca CLI / Runtime 版本、manifest `engines` 兼容性、bundle/skills 完整性（插件带 bundle 时）、存储 schema、host API 可用性。
+- 面板展示「控制面正常 / 控制面异常」与详情，提供「运行诊断」按钮。
+
+### 6. 搜索、筛选、分组与缓存预览
+
+- 搜索任务标题、spec、result、消息正文、Run 名称/目标、Agent、工作区、项目等。
+- 按主机 / 工作区 / 项目 / Agent / 状态筛选，按 Run / 项目 / 工作区 / Agent 分组。
+- 大数据量时自动裁剪缓存（workspace 与插件存储双持久化），优先保留当前范围与展开项，并提示省略的 Run / 任务 / 消息 / 执行记录 / 工作区数量，避免超过存储上限与卡顿。
+
+### 7. SSH / 远端与 Bot 对话能力保持
+
+- 自动发现本机与已配对远端环境（`orca host list` / `orca environment list`），卡片标明主机/环境并支持按主机筛选。
+- 同一会话 ID 在不同主机间保持独立记录；某台主机离线或 SSH 隧道未连接时只告警不阻塞。
+- Bot 的主聊天与任务对话继续纳入审查队列；`orca bot chats` 的隐藏/已关闭对话与 Bot 之间 delegated/agent mail 往返仍会被正确识别。
+
+## 安装方式
+
+要求 Orca 版本 `>= 1.4.248`。不需要 `npx` 或手动编译，Orca 原生内置插件安装与即时编译：
+
+### 方式一：直接让 Agent 安装
+
+在 Orca 对话框中发送：
 
 > 帮我安装并启用 Orca 插件 `rengaryang/orca-review-board`
 
-Agent 会调用 Orca 官方插件命令列出本插件申请的 6 项本地权限并请你确认，确认后即可自动安装启用。
+确认插件申请的本地权限后即可自动安装启用。
 
-### 方式二：终端一行命令安装
+### 方式二：终端命令
 
 ```bash
 orca plugin install rengaryang/orca-review-board
 ```
 
-首次安装因为插件包含后台状态同步进程，Orca 会先安全拦截并打印权限清单与一条带 `--approve <指纹>` 的确认命令；核对无误后复制执行那条命令即可启用。后续升级只需运行：
+首次安装因包含后台状态同步进程，需要按提示执行带 `--approve <指纹>` 的命令确认。升级：
 
 ```bash
 orca plugin update rengaryang.review-board
 ```
 
-### 方式三：图形界面安装
+### 方式三：图形界面
 
-在 Orca 中打开 **Settings -> Plugins -> Install from GitHub**，输入 `rengaryang/orca-review-board` 按提示授权即可。
+打开 **Settings -> Plugins -> Install from GitHub**，输入 `rengaryang/orca-review-board`。
 
 ## 权限与隐私说明
 
-本插件 **100% 本地运行，不发起任何外部网络请求，不调用第三方接口，不上传任何对话内容**。清单仅申请 6 项必要本地能力：
+本插件 **100% 本地运行，不发起任何外部网络请求，不调用第三方接口，不上传任何对话、工单或消息内容**。清单仅申请 6 项必要本地能力：
 
-- `storage:own`：在插件私有存储目录持久化每条对话的审查状态。
-- `settings:own`：读写插件自带设置项（默认工作区范围、是否显示已完成、是否显示摘要、桌面通知、忽略工作区列表）。
+- `storage:own`：持久化审查状态、Run 缓存、巡检/诊断与通知去重状态。
+- `settings:own`：读写插件设置。
 - `agent:read`：监听助手状态变化事件。
-- `workspace:read` / `workspace:write`：读取工作区列表并在点击「去查看」时切到对应工作区。
-- `notifications:show`：可选弹出系统桌面通知（默认关闭）。
+- `workspace:read` / `workspace:write`：读取工作区并在点击「去查看 / 打开」时切到对应工作区。
+- `notifications:show`：可选弹出系统桌面通知。
+
+所有 Orca CLI 读取均走只读白名单；只有用户显式点击的操作才会写：交给 Router 重新判断（question 到 Run 邮箱）与回复 Run 消息。插件不会创建/停止/释放执行者，也不会向 Bot 的真实对话自动发送测试消息。
 
 ## 插件设置项
 
-在 Orca 的插件设置中可按需调整：
-
-- **默认工作区范围**：查看全部工作区，或默认跟随当前工作区。
-- **显示「已完成」模块**：默认关闭，开启后在面板底部显示可折叠的已完成列表。
-- **显示助手最后回复摘要**：在「待我审查」卡片内直接预览回复要点。
-- **包含已配对的远端环境**：默认开启；通过 `--environment` 合并已配对的 SSH/远端 Orca 环境，离线主机只告警不阻塞本机。
-- **包含 Bot 对话**：默认开启；通过 Orca Bot CLI 把 Bot 主聊天与任务对话纳入待审队列，不支持 Bot 命令的环境会自动跳过。
-- **进入待审查时桌面提醒**：默认关闭，开启后有新待审对话时弹出系统通知。
-- **忽略的工作区名称**：用逗号隔开不想跟踪的工作区名称。
+- **默认工作区范围**：全部工作区，或跟随当前工作区。
+- **显示「已完成」模块**：默认关闭。
+- **显示助手最后回复摘要**：默认开启。
+- **包含已配对的远端环境**：默认开启。
+- **包含 Bot 对话**：默认开启；同时控制 Bot Needs you 待确认事项的读取。
+- **进入待审查时桌面提醒**：默认关闭；开启后也用于新的 Bot Needs you 提醒（按 item + eventId 去重）。
+- **Run / 队列巡检间隔**：`off` / `15m` / `30m` / `1h`（默认）/ `6h`。
+- **阻塞与待回复提醒**：默认开启。
+- **到期与无 Router 提醒**：默认开启。
+- **失败任务提醒**：默认开启。
+- **首次启用时将历史静默对话归为已完成**：默认开启。
+- **忽略的工作区名称**：逗号分隔。
 
 ---
 
 ## Quick Install (English)
 
-**Review Board for Orca** adds a persistent **Needs Review** queue in Orca's right sidebar and status bar so finished agent turns never slip through the cracks across multiple workspaces, paired SSH/remote Orca environments, Bot chats, and orchestrated worker trees.
+**Review Board for Orca** adds a persistent **Needs Review / Needs You** queue in Orca's right sidebar and status bar across local and paired SSH/remote Orca environments, Bot chats, orchestrated Runs/tickets, and Bot `needs_you` items. It includes queue scanning with deduped desktop notifications, a Doctor self-check, per-Run ticket/worker history, Router/Executor message history, and searchable/grouped cache previews.
 
 No `npx` or build step required (Orca `>= 1.4.248`). Either ask any agent inside Orca:
 
@@ -91,14 +132,20 @@ Or install directly via the Orca CLI:
 orca plugin install rengaryang/orca-review-board
 ```
 
-Approve the listed local permissions with the `--approve` command printed by Orca, then press `Cmd+Option+R` (or click the status bar badge) to toggle the board.
+Approve the listed local permissions, then press `Cmd+Option+R` (or click the status bar badge) to toggle the board.
 
 ## 开发与本地测试
 
 ```bash
 orca plugin validate . --json
-orca plugin test . --json
 orca plugin check . --json
+orca plugin test . --json
+```
+
+TypeScript 检查（需要 `.orca/types`，可先运行 `orca plugin types .`）：
+
+```bash
+npx -y -p typescript@5.6.3 tsc --noEmit -p tsconfig.json
 ```
 
 ## License

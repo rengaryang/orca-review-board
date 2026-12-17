@@ -1,5 +1,13 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import type { BoardSnapshot } from './protocol'
+import type { BoardSnapshot, ReviewCard } from './protocol'
+import type {
+  DoctorReport,
+  RunBoardSnapshot,
+  RunDetail,
+  RunView,
+  ScanResult
+} from './osaProtocol'
+import { emptyRunBoardSnapshot } from './osaProtocol'
 import * as panelModule from './panel'
 
 let panel: TestPanel | undefined
@@ -89,7 +97,11 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
       notifyOnReviewReady: false,
       includeRemoteHosts: true,
       includeBots: true,
-      hiddenWorkspaces: []
+      hiddenWorkspaces: [],
+      queueScanEvery: '1h',
+      notifyOnBlocked: true,
+      notifyOnOverdue: true,
+      notifyOnFailed: true
     },
     counts: { review: 1, working: 1, done: 1 },
     refreshedAt: 1796400100000,
@@ -219,6 +231,524 @@ test('labels remote/Bot cards, filters by host, and surfaces host sync warnings'
   await panel.select({ label: '筛选主机' }, 'local')
   assert.ok(panel.find({ text: /首页导航改版/ }))
   assert.equal(panel.find({ text: /远端 Bot 对话/ }), null)
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+function sampleRun(): RunView {
+  return {
+    runId: 'run_1',
+    name: '登录修复',
+    objective: '修复登录问题',
+    project: 'project_1',
+    projectName: 'Acme',
+    handle: 'orca_session_id:router_1',
+    canReassess: true,
+    activeTaskCount: 1,
+    tasks: [
+      {
+        id: 't_blocked',
+        runId: 'run_1',
+        title: '合并登录修复',
+        status: 'blocked',
+        spec: '完整 spec 内容',
+        result: '问题：是否合并？',
+        resultTitle: '等待确认',
+        resultSource: 'worker_report',
+        dependencies: [],
+        updatedAt: '2026-12-17T03:10:00Z',
+        dispatchId: 'ctx_b',
+        assignee: '',
+        blockedQuestion: '问题：是否合并？'
+      },
+      {
+        id: 't_done',
+        runId: 'run_1',
+        title: '已完成工单',
+        status: 'completed',
+        spec: '',
+        result: '全部完成',
+        resultTitle: '',
+        resultSource: '',
+        dependencies: [],
+        updatedAt: '2026-12-17T02:00:00Z',
+        dispatchId: 'ctx_done',
+        assignee: ''
+      }
+    ],
+    workers: [
+      {
+        dispatchId: 'ctx_b',
+        taskId: 't_blocked',
+        state: 'in_progress',
+        liveness: 'live',
+        activity: 'working',
+        agent: 'codex',
+        agentSource: '派发记录',
+        terminal: 'term_b',
+        terminalState: 'active',
+        workspace: 'wt-1',
+        hostId: 'local',
+        updatedAt: ''
+      }
+    ],
+    messages: [
+      {
+        id: 'msg_1',
+        from: 'structworker_b',
+        to: 'run:run_1',
+        subject: '确认合并',
+        body: '是否合并？',
+        type: 'question',
+        createdAt: '2026-12-17T03:11:00Z',
+        unread: true,
+        deliveredAt: '2026-12-17T03:11:01Z',
+        delivered: true,
+        taskId: 't_blocked',
+        dispatchId: 'ctx_b',
+        threadId: '',
+        replied: false,
+        source: '',
+        systemReceipt: false
+      }
+    ],
+    updatedAt: '2026-12-17T03:10:00Z',
+    host: 'local',
+    hostName: '本机'
+  }
+}
+
+function sampleRunSnapshot(): RunBoardSnapshot {
+  return {
+    runs: [sampleRun()],
+    workspaces: [
+      { id: 'wt-1', name: '前端改版', path: '/repo', project: 'project_1', projectName: 'Acme', host: 'local' }
+    ],
+    projects: [{ id: 'project_1', name: 'Acme', host: 'local' }],
+    agents: [{ id: 'codex', name: 'Codex', host: 'local' }],
+    stats: {
+      totalRuns: 1,
+      totalTasks: 2,
+      completedTasks: 1,
+      activeTasks: 1,
+      blockedTasks: 1,
+      failedTasks: 0,
+      overduePendingTasks: 0,
+      actionableMessages: 1,
+      noRouterRuns: 0,
+      byRun: [{ key: 'run_1', label: '登录修复', count: 1 }],
+      byProject: [{ key: 'project_1', label: 'Acme', count: 1 }],
+      byWorkspace: [{ key: 'wt-1', label: '前端改版', count: 1 }],
+      byAgent: [{ key: 'codex', label: 'codex', count: 1 }]
+    },
+    more: false,
+    warnings: [],
+    cache: {
+      truncated: true,
+      omittedRuns: 2,
+      omittedTasks: 4,
+      omittedMessages: 3,
+      omittedWorkers: 1,
+      omittedWorkspaces: 1,
+      omittedProjects: 0,
+      omittedWarnings: 0
+    },
+    refreshedAt: 1796400100000
+  }
+}
+
+function sampleDoctorReport(): DoctorReport {
+  return {
+    ok: true,
+    checkedAt: '2026-12-17T04:00:00.000Z',
+    cliVersion: '1.4.312',
+    runtimeVersion: '1.4.312',
+    contractOk: true,
+    manifest: {
+      version: '0.2.0',
+      engines: '>=1.4.248',
+      requiredVersion: '1.4.248',
+      compatible: true
+    },
+    bundle: { applicable: false, version: '', ok: true, skills: [] },
+    storage: { schemaVersion: 1, supported: 1, readOnly: false },
+    host: { api: { major: 1, minor: 10 }, available: ['workspace.open'], missing: [] },
+    warnings: [],
+    errors: []
+  }
+}
+
+function sampleDetail(overrides: Partial<RunDetail> = {}): RunDetail {
+  const run = sampleRun()
+  return {
+    host: 'local',
+    runId: 'run_1',
+    taskId: 't_blocked',
+    dispatchId: 'ctx_b',
+    run: {
+      runId: 'run_1',
+      name: '登录修复',
+      objective: '修复登录问题',
+      project: 'project_1',
+      projectName: 'Acme',
+      handle: run.handle,
+      canReassess: true,
+      updatedAt: run.updatedAt,
+      host: 'local',
+      hostName: '本机'
+    },
+    task: run.tasks[0],
+    workers: run.workers,
+    spec: '完整 spec 内容',
+    result: '问题：是否合并？',
+    messages: run.messages,
+    source: 'transcript · 最近一轮',
+    text: 'user：任务输入\\n\\nassistant：执行结果',
+    cursor: '',
+    limited: false,
+    warnings: [],
+    ...overrides
+  }
+}
+
+function runCard(): ReviewCard {
+  return {
+    id: 'runcard::local::run_1::task::t_blocked',
+    kind: 'task',
+    source: 'task',
+    agent: 'codex',
+    rawState: 'blocked',
+    bucket: 'review',
+    needsDecision: true,
+    activeChildCount: 0,
+    waitingForChildren: false,
+    env: 'local',
+    hostName: '本机',
+    isBotChat: false,
+    worktreeId: '',
+    workspace: '前端改版',
+    repo: 'Acme',
+    paneKey: '',
+    title: '合并登录修复',
+    replyPreview: '问题：是否合并？',
+    updatedAt: 1796400000000,
+    reviewSinceAt: 1796400000000,
+    completedAt: null,
+    runId: 'run_1',
+    runName: '登录修复',
+    taskId: 't_blocked',
+    dispatchId: 'ctx_b',
+    ticketStatus: 'blocked',
+    taskStatus: 'blocked',
+    blockedQuestion: '问题：是否合并？',
+    canReassess: true
+  }
+}
+
+test('shows Run/工单 section, cache banner, grouping, scan and doctor controls, and unified run cards', async () => {
+  const snap = sampleSnapshot(false)
+  snap.cards.push(runCard())
+  snap.counts = { review: 2, working: 1, done: 1 }
+  snap.runSummary = {
+    totalRuns: 1,
+    activeTasks: 1,
+    completedTasks: 1,
+    blockedTasks: 1,
+    failedTasks: 0,
+    overduePendingTasks: 0,
+    unansweredMessages: 1,
+    noRouterRuns: 0,
+    urgent: 2,
+    todo: 2,
+    truncated: true,
+    omittedRuns: 2,
+    omittedTasks: 4,
+    omittedMessages: 3,
+    omittedWorkspaces: 1,
+    warnings: []
+  }
+  let scanCalls = 0
+  let doctorCalls = 0
+  const scanResult: ScanResult = {
+    ok: true,
+    scannedAt: '2026-12-17T04:00:00.000Z',
+    summary: {
+      blocked: 1,
+      unanswered: 1,
+      overduePending: 0,
+      failed: 0,
+      noRouter: 0,
+      total: 2,
+      items: [
+        {
+          kind: 'blocked',
+          key: 'runcard::local::run_1::task::t_blocked',
+          host: 'local',
+          runId: 'run_1',
+          taskId: 't_blocked',
+          title: '合并登录修复',
+          detail: '问题：是否合并？'
+        }
+      ],
+      itemsTruncated: false
+    },
+    notified: {},
+    notificationCount: 0,
+    warnings: [],
+    reason: 'manual'
+  }
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => sampleRunSnapshot(),
+      'runs.doctor': () => {
+        doctorCalls += 1
+        return sampleDoctorReport()
+      },
+      'runs.scan': () => {
+        scanCalls += 1
+        return scanResult
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: 'Run / 工单' }))
+  assert.ok(panel.find({ text: /控制面正常/ }))
+  assert.ok(panel.find({ text: /缓存已裁剪/ }))
+  assert.ok(panel.find({ text: /省略 2 个 Run/ }))
+  assert.ok(panel.find({ text: /已完成统计：\s*1\s*项/ }))
+  assert.ok(panel.find({ text: /合并登录修复/ }))
+  assert.ok(panel.find({ text: /登录修复/ }))
+  assert.ok(panel.findAll({ text: '工单' }).length >= 1)
+  assert.ok(panel.findAll({ role: 'button', text: '确认完成' }).length >= 2)
+
+  // Scan now updates the summary.
+  await panel.press({ role: 'button', text: '立即扫描' })
+  assert.equal(scanCalls, 1)
+  assert.ok(panel.find({ text: /阻塞 1/ }))
+  assert.ok(panel.find({ text: /待回复 1/ }))
+
+  // Run doctor refreshes and renders manifest/storage/host details.
+  await panel.press({ role: 'button', text: '运行诊断' })
+  assert.ok(doctorCalls >= 2)
+  assert.ok(panel.find({ text: /manifest 0\.2\.0/ }))
+  assert.ok(panel.find({ text: /storage schema\s*1\s*\/\s*1/ }))
+
+  // Status filter narrows rows; grouping select changes group header.
+  await panel.select({ label: 'Run 筛选状态' }, 'blocked')
+  assert.ok(panel.find({ text: /合并登录修复/ }))
+  await panel.select({ label: 'Run 分组' }, 'project')
+  assert.ok(panel.find({ text: /Acme/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('opens Run detail, paginates worker history and replies to a message', async () => {
+  const snap = sampleSnapshot(false)
+  snap.cards = []
+  snap.counts = { review: 0, working: 0, done: 0 }
+  const detailCalls: Record<string, unknown>[] = []
+  const actionCalls: Record<string, unknown>[] = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => sampleRunSnapshot(),
+      'runs.doctor': () => sampleDoctorReport(),
+      'runs.detail': (input: unknown) => {
+        detailCalls.push(input as Record<string, unknown>)
+        const req = input as { history?: boolean; cursor?: string }
+        if (!req.history) return sampleDetail()
+        if (req.cursor === 'next_1') {
+          return sampleDetail({ history: true, cursor: '', text: 'assistant：第二页记录', source: 'transcript · 历史记录' })
+        }
+        return sampleDetail({ history: true, cursor: 'next_1', text: 'assistant：第一页历史', source: 'transcript · 历史记录' })
+      },
+      'runs.action': (input: unknown) => {
+        actionCalls.push(input as Record<string, unknown>)
+        return { ok: true, message: '已回复消息，卡片已归档' }
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  // Expand the blocked task row detail.
+  const detailButtons = panel.findAll({ role: 'button', text: '详情' })
+  assert.ok(detailButtons.length > 0)
+  await panel.press(detailButtons[0])
+  assert.equal(detailCalls.length, 1)
+  assert.equal(detailCalls[0].runId, 'run_1')
+  assert.equal(detailCalls[0].taskId, 't_blocked')
+  assert.ok(panel.find({ text: /完整 spec 内容/ }))
+  assert.ok(panel.find({ text: /任务输入/ }))
+  assert.ok(panel.find({ text: /Router \/ Executor 往来消息（\s*1\s*）/ }))
+  assert.ok(panel.find({ text: /是否合并？/ }))
+
+  // Load history, then paginate with the returned cursor.
+  await panel.press({ role: 'button', text: '查看执行历史' })
+  assert.ok(panel.find({ text: /assistant：第一页历史/ }))
+  await panel.press({ role: 'button', text: '读取后续记录' })
+  assert.ok(panel.find({ text: /assistant：第二页记录/ }))
+  assert.equal(detailCalls.some((call) => call.history === true && call.cursor === 'next_1'), true)
+
+  // Reply to the unanswered message row.
+  const replyButtons = panel.findAll({ role: 'button', text: '回复' })
+  assert.ok(replyButtons.length > 0)
+  await panel.press(replyButtons[replyButtons.length - 1])
+  await panel.type({ label: '回复消息' }, '可以合并')
+  await panel.press({ role: 'button', text: '发送' })
+  const replyCall = actionCalls.find((call) => call.kind === 'reply')!
+  assert.ok(replyCall)
+  assert.equal(replyCall.runId, 'run_1')
+  assert.equal(replyCall.messageId, 'msg_1')
+  assert.equal(replyCall.text, '可以合并')
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+function botCard(overrides: Partial<ReviewCard> = {}): ReviewCard {
+  return {
+    id: 'botitem::local::mac-work::50',
+    kind: 'bot-item',
+    source: 'bot-item',
+    agent: 'codex',
+    rawState: 'blocked',
+    bucket: 'review',
+    needsDecision: true,
+    activeChildCount: 0,
+    waitingForChildren: false,
+    env: 'local',
+    hostName: '本机',
+    isBotChat: true,
+    worktreeId: '',
+    workspace: 'mac-work',
+    repo: 'Bots',
+    paneKey: '',
+    title: '确认是否合并 PR #2',
+    replyPreview: '合并 PR #2？',
+    updatedAt: 1797000050000,
+    reviewSinceAt: 1797000050000,
+    completedAt: null,
+    botName: 'mac-work',
+    itemNumber: 50,
+    questionText: '是否现在合并 PR #2？',
+    questionGist: '合并 PR #2？',
+    questionEventId: 'e900',
+    questionDecisions: [
+      {
+        question: '是否现在合并 PR #2？',
+        replies: [
+          { label: '立即合并', recommended: true },
+          { label: '等评审', detail: '等待 reviewer 通过', recommended: false }
+        ]
+      }
+    ],
+    itemDescription: 'PR #2 已通过全部测试，等待你确认合并。',
+    itemStatus: 'needs_you',
+    itemChatId: 'chat-home-50',
+    itemChatKind: 'home',
+    itemChatTitle: 'Home',
+    itemOwner: 'mac-work',
+    itemLinks: [{ kind: 'pr', ref: 'rengaryang/orca-review-board#2', title: 'Keep board responsive' }],
+    ...overrides
+  }
+}
+
+test('renders Bot Needs you items prominently, expands details, filters by host and opens chat', async () => {
+  const snap = sampleSnapshot(false)
+  const local = botCard()
+  const remote = botCard({
+    id: 'botitem::cndev::cndev-work::8',
+    env: 'cndev',
+    hostName: 'cndev',
+    botName: 'cndev-work',
+    itemNumber: 8,
+    title: '远端 Bot 待确认',
+    questionText: '远端是否继续构建？',
+    questionGist: '继续构建？',
+    itemDescription: '远端构建等待确认。',
+    itemChatId: 'chat-remote-8',
+    itemChatKind: 'task',
+    itemChatTitle: '远端构建对话',
+    questionDecisions: [
+      { question: '远端是否继续构建？', replies: [{ label: '继续', recommended: true }] }
+    ]
+  })
+  snap.cards = [local, remote]
+  snap.counts = { review: 2, working: 0, done: 0 }
+  snap.hosts = [
+    { key: 'local', name: '本机', kind: 'local', reviewCount: 1, workingCount: 0, error: null },
+    { key: 'cndev', name: 'cndev', kind: 'remote', sshTarget: 'cndev', reviewCount: 1, workingCount: 0, error: null }
+  ]
+  snap.runSummary = {
+    totalRuns: 0,
+    activeTasks: 0,
+    completedTasks: 0,
+    blockedTasks: 0,
+    failedTasks: 0,
+    overduePendingTasks: 0,
+    unansweredMessages: 0,
+    noRouterRuns: 0,
+    urgent: 2,
+    todo: 2,
+    truncated: false,
+    omittedRuns: 0,
+    omittedTasks: 0,
+    omittedMessages: 0,
+    omittedWorkspaces: 0,
+    warnings: []
+  }
+  snap.botNeedsYou = { count: 2, bots: 2, warnings: [] }
+  let openedId: string | null = null
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => emptyRunBoardSnapshot(1796400100000),
+      'runs.doctor': () => sampleDoctorReport(),
+      'card.open': (input: unknown) => {
+        openedId = (input as { id: string }).id
+        return { ok: true, message: '已打开 Bot 对话' }
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /Needs you\s*2/ }))
+  assert.ok(panel.find({ text: /Bot 需要你确认（\s*2\s*）/ }))
+  assert.ok(panel.find({ text: /确认是否合并 PR #2/ }))
+  assert.ok(panel.find({ text: /mac-work/ }))
+  assert.ok(panel.find({ role: 'button', text: '去处理' }))
+  assert.ok(panel.findAll({ text: /推荐/ }).length >= 1)
+  assert.ok(panel.findAll({ text: /立即合并/ }).length >= 1)
+
+  // Host filter follows the bot's environment.
+  await panel.select({ label: '筛选主机' }, 'cndev')
+  assert.ok(panel.find({ text: /远端 Bot 待确认/ }))
+  assert.equal(panel.find({ text: /确认是否合并 PR #2/ }), null)
+  await panel.select({ label: '筛选主机' }, 'local')
+  assert.ok(panel.find({ text: /确认是否合并 PR #2/ }))
+  assert.equal(panel.find({ text: /远端 Bot 待确认/ }), null)
+
+  // Opening 详情 expands full question, description, options and links.
+  const detailButtons = panel.findAll({ role: 'button', text: '详情' })
+  assert.ok(detailButtons.length > 0)
+  await panel.press(detailButtons[0])
+  assert.ok(panel.find({ text: /完整问题：/ }))
+  assert.ok(panel.find({ text: /是否现在合并 PR #2？/ }))
+  assert.ok(panel.find({ text: /PR #2 已通过全部测试/ }))
+  assert.ok(panel.find({ text: /等评审/ }))
+  assert.ok(panel.find({ text: /事件 e900/ }))
+  assert.ok(panel.find({ text: /Keep board responsive/ }))
+
+  // 去处理 opens the matching Bot chat via card.open.
+  await panel.press({ role: 'button', text: '去处理' })
+  assert.equal(openedId, 'botitem::local::mac-work::50')
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])

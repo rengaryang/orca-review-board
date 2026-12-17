@@ -8,10 +8,14 @@ import {
   type OrcaCliAdapter,
   type ReadOptions
 } from './orcaCli'
+import { OsaCli, type OsaRunJson, type OsaRunText } from './osaCli'
+import { BotNeedsYouClient, botItemCardId, type BotNeedsYouRunner } from './botNeedsYou'
 import * as workerModule from './worker'
 
 afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
+  workerModule.__setOsaCliForTests(null)
+  workerModule.__setBotNeedsYouClientForTests(null)
   workerModule.__setRefreshTimingForTests(null)
 })
 

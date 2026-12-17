@@ -111,7 +111,31 @@ function cleanCliEnv(): Record<string, string | undefined> {
   return env
 }
 
-function runOrcaJson(
+/** Raw text runner for non-JSON commands such as `orca --version`. */
+export function runOrcaText(
+  args: string[],
+  timeoutMs = 15000,
+  cwd?: string
+): Promise<{ ok: boolean; stdout: string; error?: string }> {
+  const exe = resolveOrcaExecutable()
+  return new Promise((resolve) => {
+    execFile(
+      exe,
+      args,
+      { cwd: cwd ?? tmpdir(), timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env: cleanCliEnv() },
+      (err, stdout, stderr) => {
+        if (err) {
+          resolve({ ok: false, stdout: String(stdout ?? ''), error: stderr.trim() || err.message || 'Orca 命令执行失败' })
+          return
+        }
+        resolve({ ok: true, stdout: String(stdout ?? '') })
+      }
+    )
+  })
+}
+
+/** Runs one `orca ... --json` call and unwraps the CLI's `{ ok, result, error }` envelope. */
+export function runOrcaJson(
   args: string[],
   timeoutMs = 15000,
   cwd?: string,

@@ -1,6 +1,6 @@
 // Orca right-sidebar Review Board panel (Chinese, high information scent).
-// Primary view shows ONLY「待我审查」and「进行中」.
-// 「已完成」is hidden by default and only shown when enabled in plugin settings.
+// Primary view shows ONLY「待我审查」and「进行中」;「已完成」is hidden by default.
+// A second Run / ticket section exposes orchestration Runs, queue scan and control-plane doctor.
 import {
   atom,
   Badge,
@@ -27,10 +27,35 @@ import {
   type PanelContext
 } from 'orca'
 import type { BoardSnapshot, ReviewCard, WorkspaceScopeSetting } from './protocol'
+import { CACHE_VERSION, migrateCache } from './osaCache'
+import {
+  emptyRunBoardSnapshot,
+  type DoctorReport,
+  type MessageView,
+  type RunBoardSnapshot,
+  type RunDetail
+} from './osaProtocol'
+import {
+  buildRunRows,
+  groupRunRows,
+  runRowMatches,
+  type RunGroupMode,
+  type RunRow
+} from './osaState'
 
 const ALL_HOSTS = '__all_hosts__'
 const ALL_WORKSPACES = '__all__'
 const FOCUSED_WORKSPACE = '__focused__'
+const ALL = '__all__'
+
+interface RunSelectionLike {
+  key: string
+  host: string
+  runId: string
+  taskId?: string
+  dispatchId?: string
+  messageId?: string
+}
 
 const board = atom<BoardSnapshot | null>(null)
 const loading = atom<boolean>(true)
@@ -46,13 +71,49 @@ const expandedUpdatedAt = atom<number>(0)
 const expandedText = atom<string>('')
 const loadingDetail = atom<boolean>(false)
 
+const runBoard = atom<RunBoardSnapshot | null>('run-board-snapshot', null, {
+  persist: 'workspace',
+  version: CACHE_VERSION,
+  migrate: (value) => migrateCache(value)
+})
+const runLoading = atom<boolean>(false)
+const runQuery = atom<string>('')
+const runHost = atom<string>(ALL)
+const runWorkspace = atom<string>(ALL)
+const runProject = atom<string>(ALL)
+const runAgent = atom<string>(ALL)
+const runStatus = atom<string>(ALL)
+const runGroup = atom<RunGroupMode>('run')
+const runLimit = atom<number>(40)
+const runExpanded = atom<Record<string, boolean>>({})
+const runDetails = atom<Record<string, RunDetail>>({})
+const runDetailLoading = atom<Record<string, boolean>>({})
+const runDetailErrors = atom<Record<string, string>>({})
+const runReplyKey = atom<string | null>(null)
+const runReplyDraft = atom<string>('')
+const runScanBusy = atom<boolean>(false)
+const runScanResult = atom<import('./osaProtocol').ScanResult | null>(null)
+const runDoctorBusy = atom<boolean>(false)
+const runDoctorReport = atom<DoctorReport | null>(null)
+const runDoctorError = atom<string>('')
+
 let detailSeq = 0
+let searchTimer: ReturnType<typeof setTimeout> | undefined
 
 function setBusy(id: string, flag: boolean): void {
   update(busyIds, (prev) => {
     const next = { ...prev }
     if (flag) next[id] = true
     else delete next[id]
+    return next
+  })
+}
+
+function setDetailLoading(key: string, flag: boolean): void {
+  update(runDetailLoading, (prev) => {
+    const next = { ...prev }
+    if (flag) next[key] = true
+    else delete next[key]
     return next
   })
 }
@@ -83,7 +144,6 @@ function reconcileTransientUi(snap: BoardSnapshot): void {
   const repId = read(replyingId)
   if (repId) {
     const card = snap.cards.find((c) => c.id === repId)
-    // Only discard an unsent reply draft if the card is gone or explicitly completed (preserve draft during transient flickers).
     if (!card || card.bucket === 'done') {
       set(replyingId, null)
       set(replyDraft, '')
@@ -108,6 +168,10 @@ function applySnapshot(snap: BoardSnapshot): void {
   set(loading, false)
 }
 
+function errorText(err: unknown): string {
+  return err instanceof Error && err.message ? err.message : String(err)
+}
+
 async function fetchBoard(refresh: boolean): Promise<void> {
   if (!read(board)) set(loading, true)
   try {
@@ -115,8 +179,86 @@ async function fetchBoard(refresh: boolean): Promise<void> {
     applySnapshot(snap)
     if (refresh) set(notice, null)
   } catch (err) {
-    set(notice, { tone: 'danger', text: `刷新失败：${(err as Error).message}` })
+    set(notice, { tone: 'danger', text: `刷新失败：${errorText(err)}` })
     set(loading, false)
+  }
+}
+
+async function fetchRuns(force: boolean, limitOverride?: number): Promise<void> {
+  if (!read(runBoard)) set(runLoading, true)
+  try {
+    const query = read(runQuery).trim()
+    const input: { query?: string; force?: boolean; limit?: number; priorityRunIds?: string[] } = {}
+    if (query) input.query = query
+    if (force) input.force = true
+    if (limitOverride) input.limit = limitOverride
+    const priority = new Set<string>()
+    const expanded = read(runExpanded)
+    for (const [key, open] of Object.entries(expanded)) {
+      if (!open) continue
+      const match = key.match(/^runcard::[^:]+::([^:]+)::/)
+      if (match) priority.add(match[1])
+    }
+    const current = read(runBoard)
+    if (current) {
+      const boardSnap = read(board)
+      const rows = buildRunRows(current, Date.now())
+      for (const row of rows) {
+        if (
+          runRowMatches(row, {
+            host: read(runHost),
+            workspace: read(runWorkspace),
+            project: read(runProject),
+            agent: read(runAgent),
+            status: read(runStatus),
+            includeHistory: boardSnap?.settings.showCompleted ?? false
+          })
+        ) {
+          priority.add(row.runId)
+        }
+      }
+    }
+    if (priority.size > 0) input.priorityRunIds = [...priority]
+    const next = await plugin.request('runs.list', input, { timeoutMs: 60000 })
+    set(runBoard, next)
+  } catch (err) {
+    const message = errorText(err)
+    if (!/unknown[_\s-]?method/i.test(message)) {
+      set(notice, { tone: 'warning', text: `Run / 工单读取失败：${message}` })
+    }
+  } finally {
+    set(runLoading, false)
+  }
+}
+
+async function fetchDoctor(force: boolean): Promise<void> {
+  if (read(runDoctorBusy)) return
+  set(runDoctorBusy, true)
+  try {
+    const report = await plugin.request('runs.doctor', force ? { force: true } : undefined, {
+      timeoutMs: 60000
+    })
+    set(runDoctorReport, report)
+    set(runDoctorError, '')
+  } catch (err) {
+    const message = errorText(err)
+    if (!/unknown[_\s-]?method/i.test(message)) set(runDoctorError, message)
+  } finally {
+    set(runDoctorBusy, false)
+  }
+}
+
+async function handleScanNow(): Promise<void> {
+  if (read(runScanBusy)) return
+  set(runScanBusy, true)
+  try {
+    const result = await plugin.request('runs.scan', { reason: 'manual', force: true }, { timeoutMs: 60000 })
+    set(runScanResult, result)
+    if (result.ok) set(notice, null)
+  } catch (err) {
+    set(notice, { tone: 'danger', text: `队列巡检失败：${errorText(err)}` })
+  } finally {
+    set(runScanBusy, false)
   }
 }
 
@@ -127,11 +269,12 @@ async function handleComplete(id: string): Promise<void> {
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
       set(notice, null)
+      void fetchRuns(false)
     } else {
       set(notice, { tone: 'danger', text: res.message || '确认完成失败' })
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `确认完成失败：${(err as Error).message}` })
+    set(notice, { tone: 'danger', text: `确认完成失败：${errorText(err)}` })
   } finally {
     setBusy(id, false)
   }
@@ -144,11 +287,12 @@ async function handleReopen(id: string): Promise<void> {
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
       set(notice, null)
+      void fetchRuns(false)
     } else {
       set(notice, { tone: 'danger', text: res.message || '移回待审失败' })
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `移回待审失败：${(err as Error).message}` })
+    set(notice, { tone: 'danger', text: `移回待审失败：${errorText(err)}` })
   } finally {
     setBusy(id, false)
   }
@@ -164,7 +308,7 @@ async function handleOpen(id: string): Promise<void> {
       set(notice, null)
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `打开工作区失败：${(err as Error).message}` })
+    set(notice, { tone: 'danger', text: `打开工作区失败：${errorText(err)}` })
   } finally {
     setBusy(id, false)
   }
@@ -191,7 +335,7 @@ async function handleToggleDetail(card: ReviewCard): Promise<void> {
     }
   } catch (err) {
     if (detailSeq === reqId && read(expandedId) === card.id) {
-      set(expandedText, `读取失败：${(err as Error).message}`)
+      set(expandedText, `读取失败：${errorText(err)}`)
     }
   } finally {
     if (detailSeq === reqId) {
@@ -200,25 +344,188 @@ async function handleToggleDetail(card: ReviewCard): Promise<void> {
   }
 }
 
-async function handleSendReply(id: string): Promise<void> {
+async function handleSendReply(card: ReviewCard): Promise<void> {
   const text = read(replyDraft).trim()
   if (!text) return
-  setBusy(id, true)
+  setBusy(card.id, true)
   try {
-    const res = await plugin.request('card.reply', { id, text })
+    const res = await plugin.request('card.reply', { id: card.id, text })
     if (res.snapshot) applySnapshot(res.snapshot)
     if (res.ok) {
       set(replyingId, null)
       set(replyDraft, '')
       set(notice, null)
+      if (card.source && card.source !== 'session') void fetchRuns(false)
     } else {
       set(notice, { tone: 'danger', text: res.message || '发送回复失败' })
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `发送回复失败：${(err as Error).message}` })
+    set(notice, { tone: 'danger', text: `发送回复失败：${errorText(err)}` })
   } finally {
-    setBusy(id, false)
+    setBusy(card.id, false)
   }
+}
+
+function selectionFromCard(card: ReviewCard): RunSelectionLike {
+  return {
+    key: card.id,
+    host: card.env,
+    runId: card.runId || '',
+    ...(card.taskId ? { taskId: card.taskId } : {}),
+    ...(card.dispatchId ? { dispatchId: card.dispatchId } : {}),
+    ...(card.messageId ? { messageId: card.messageId } : {})
+  }
+}
+
+function selectionFromRow(row: RunRow): RunSelectionLike {
+  return {
+    key: row.id,
+    host: row.host,
+    runId: row.runId,
+    ...(row.taskId ? { taskId: row.taskId } : {}),
+    ...(row.dispatchId ? { dispatchId: row.dispatchId } : {}),
+    ...(row.messageId ? { messageId: row.messageId } : {})
+  }
+}
+
+async function loadRunDetail(
+  selection: RunSelectionLike,
+  mode: 'latest' | 'history' | 'next' = 'latest',
+  dispatchIdOverride?: string
+): Promise<void> {
+  if (!selection.runId) return
+  const key = mode === 'latest' ? selection.key : `${selection.key}:history`
+  if (read(runDetailLoading)[key]) return
+  setDetailLoading(key, true)
+  try {
+    const previous = read(runDetails)[key]
+    const dispatchId = dispatchIdOverride || selection.dispatchId
+    const detail = await plugin.request(
+      'runs.detail',
+      {
+        host: selection.host,
+        runId: selection.runId,
+        ...(selection.taskId ? { taskId: selection.taskId } : {}),
+        ...(dispatchId ? { dispatchId } : {}),
+        ...(selection.messageId ? { messageId: selection.messageId } : {}),
+        history: mode !== 'latest',
+        ...(mode === 'next' && previous?.cursor ? { cursor: previous.cursor } : {})
+      },
+      { timeoutMs: 60000 }
+    )
+    const merged =
+      mode === 'next' && previous
+        ? { ...detail, text: `${previous.text}\n\n${detail.text}` }
+        : detail
+    set(runDetails, { ...read(runDetails), [key]: merged })
+    set(runDetailErrors, { ...read(runDetailErrors), [key]: '' })
+  } catch (err) {
+    set(runDetailErrors, { ...read(runDetailErrors), [key]: errorText(err) })
+  } finally {
+    setDetailLoading(key, false)
+  }
+}
+
+function toggleRunExpanded(key: string, selection?: RunSelectionLike): void {
+  const current = read(runExpanded)
+  const next = !current[key]
+  set(runExpanded, { ...current, [key]: next })
+  if (next && selection && !read(runDetails)[selection.key]) {
+    void loadRunDetail(selection, 'latest')
+  }
+}
+
+async function handleRunAction(
+  selection: RunSelectionLike,
+  kind: 'open' | 'reassess' | 'reply',
+  text?: string
+): Promise<void> {
+  const busyKey = `${selection.key}:${kind}`
+  setBusy(busyKey, true)
+  try {
+    const res = await plugin.request(
+      'runs.action',
+      {
+        host: selection.host,
+        runId: selection.runId,
+        ...(selection.taskId ? { taskId: selection.taskId } : {}),
+        ...(selection.dispatchId ? { dispatchId: selection.dispatchId } : {}),
+        ...(selection.messageId ? { messageId: selection.messageId } : {}),
+        kind,
+        ...(text ? { text } : {})
+      },
+      { timeoutMs: 60000 }
+    )
+    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.ok) {
+      if (res.receipt) {
+        set(notice, { tone: 'neutral', text: `${res.message || '已完成'}${res.receipt ? '（已收到回执）' : ''}` })
+      } else if (res.message) {
+        set(notice, { tone: 'neutral', text: res.message })
+      } else {
+        set(notice, null)
+      }
+      if (kind === 'reply') {
+        set(runReplyKey, null)
+        set(runReplyDraft, '')
+        void fetchRuns(false)
+      }
+    } else {
+      set(notice, { tone: 'danger', text: res.message || '操作失败' })
+    }
+  } catch (err) {
+    set(notice, { tone: 'danger', text: `操作失败：${errorText(err)}` })
+  } finally {
+    setBusy(busyKey, false)
+  }
+}
+
+function messageStatusLabel(message: MessageView): string {
+  if (message.replied) return '已回复'
+  const readLabel = message.unread ? '未读' : '已读'
+  const delivered = message.delivered ? '已送达' : '待送达'
+  return `${readLabel} · ${delivered}`
+}
+
+function runTicketLabel(status: string): { text: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' } {
+  switch (status) {
+    case 'blocked':
+      return { text: '阻塞', tone: 'danger' }
+    case 'failed':
+      return { text: '失败', tone: 'danger' }
+    case 'overdue-pending':
+      return { text: '到期复查', tone: 'danger' }
+    case 'pending':
+      return { text: '待复查', tone: 'neutral' }
+    case 'ready':
+      return { text: '就绪', tone: 'success' }
+    case 'dispatched':
+      return { text: '已派发', tone: 'accent' }
+    case 'cancelled':
+      return { text: '已取消', tone: 'neutral' }
+    case 'completed':
+      return { text: '已完成', tone: 'success' }
+    case 'unanswered':
+      return { text: '待回复', tone: 'warning' }
+    case 'no-router':
+      return { text: '无 Router', tone: 'warning' }
+    default:
+      return { text: status || '未知', tone: 'neutral' }
+  }
+}
+
+function cardTicketLabel(card: ReviewCard): { text: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' } {
+  if (card.overdue) return { text: '到期复查', tone: 'danger' }
+  if (card.ticketStatus) return runTicketLabel(card.ticketStatus)
+  if (card.needsDecision) return { text: '需你拍板', tone: 'danger' }
+  return { text: '待审查', tone: 'warning' }
+}
+
+function sourceLabel(card: ReviewCard): string | null {
+  if (card.source === 'task') return '工单'
+  if (card.source === 'message') return '消息'
+  if (card.source === 'run') return 'Run'
+  return null
 }
 
 export function setup(ctx: PanelContext): void {
@@ -227,16 +534,409 @@ export function setup(ctx: PanelContext): void {
       applySnapshot(snap)
     })
   )
+  ctx.subscriptions.push(plugin.on('runs.scan.done', (result) => set(runScanResult, result)))
+  ctx.subscriptions.push(plugin.on('runs.doctor.done', (report) => set(runDoctorReport, report)))
+  ctx.subscriptions.push({
+    dispose: () => {
+      clearTimeout(searchTimer)
+    }
+  })
   void fetchBoard(true)
+  void fetchRuns(true)
+  void fetchDoctor(false)
 }
 
-function ReviewCardView({
-  card,
-  showLastReply
-}: {
-  card: ReviewCard
-  showLastReply: boolean
-}) {
+function RunDetailView({ selection }: { selection: RunSelectionLike }) {
+  const detailKey = selection.key
+  const historyKey = `${selection.key}:history`
+  const detail = read(runDetails)[detailKey]
+  const history = read(runDetails)[historyKey]
+  const loading = Boolean(read(runDetailLoading)[detailKey])
+  const historyLoading = Boolean(read(runDetailLoading)[historyKey])
+  const error = read(runDetailErrors)[detailKey]
+  const historyError = read(runDetailErrors)[historyKey]
+  const expanded = read(runExpanded)
+  const historyOpen = Boolean(expanded[historyKey])
+  const messagesOpen = Boolean(expanded[`${detailKey}:messages`]) || (detail?.messages.length ?? 0) <= 3
+
+  if (loading && !detail) {
+    return (
+      <Row gap="xs" align="center">
+        <Spinner label="读取详情" />
+        <Text size="xs" muted>
+          正在读取 Run / 工单详情…
+        </Text>
+      </Row>
+    )
+  }
+  if (error && !detail) {
+    return <Callout tone="danger">{error}</Callout>
+  }
+  if (!detail) {
+    return (
+      <Button size="xs" variant="ghost" onPress={() => void loadRunDetail(selection, 'latest')}>
+        加载详情
+      </Button>
+    )
+  }
+
+  return (
+    <Stack gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" muted>
+          Run {detail.runId} · Router {detail.run.handle || '未绑定'} · {detail.run.hostName}
+        </Text>
+        <Row gap="xs">
+          <Button size="xs" variant="ghost" disabled={loading} onPress={() => void loadRunDetail(selection, 'latest')}>
+            刷新详情
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={historyLoading}
+            onPress={() => {
+              const next = !historyOpen
+              set(runExpanded, { ...read(runExpanded), [historyKey]: next })
+              if (next && !history) void loadRunDetail(selection, 'history')
+            }}
+          >
+            {historyOpen ? '收起执行历史' : '查看执行历史'}
+          </Button>
+        </Row>
+      </Row>
+
+      {detail.task?.blockedQuestion && (
+        <Callout tone="warning" title="阻塞问题">
+          <Text size="xs">{detail.task.blockedQuestion}</Text>
+        </Callout>
+      )}
+      {detail.task?.dependencies?.length ? (
+        <Text size="xs" tone="warning">
+          未完成依赖：{detail.task.dependencies.join('、')}
+        </Text>
+      ) : null}
+
+      {detail.spec ? (
+        <Stack gap="xs">
+          <Text size="xs" weight="semibold">
+            Spec
+          </Text>
+          <Box padding="xs" background="muted" radius="sm" maxHeight={160} scroll="y">
+            <Text size="xs">{detail.spec.slice(0, 16000)}</Text>
+          </Box>
+          {detail.spec.length > 16000 ? (
+            <Text size="xs" tone="warning">
+              内容超过 16000 字，已截断显示；原始记录未改动。
+            </Text>
+          ) : null}
+        </Stack>
+      ) : null}
+
+      {detail.result ? (
+        <Stack gap="xs">
+          <Text size="xs" weight="semibold">
+            Result
+          </Text>
+          <Box padding="xs" background="muted" radius="sm" maxHeight={160} scroll="y">
+            <Text size="xs">{detail.result.slice(0, 16000)}</Text>
+          </Box>
+          {detail.result.length > 16000 ? (
+            <Text size="xs" tone="warning">
+              内容超过 16000 字，已截断显示；原始记录未改动。
+            </Text>
+          ) : null}
+        </Stack>
+      ) : null}
+
+      <Stack gap="xs">
+        <Text size="xs" weight="semibold">
+          执行者会话
+        </Text>
+        <Text size="xs" muted>
+          {detail.workers.length > 0
+            ? `派发 ${detail.dispatchId || detail.workers[0].dispatchId} · ${detail.workers.length} 个执行记录`
+            : '尚无执行者会话'}
+        </Text>
+        {detail.workers.length > 1 ? (
+          <Row gap="xs" wrap>
+            {detail.workers.map((worker) => (
+              <Button
+                key={worker.dispatchId}
+                size="xs"
+                variant={worker.dispatchId === detail.dispatchId ? 'outline' : 'ghost'}
+                onPress={() => void loadRunDetail(selection, 'latest', worker.dispatchId)}
+              >
+                {worker.agent || 'Agent'} · {worker.dispatchId.slice(-8)}
+              </Button>
+            ))}
+          </Row>
+        ) : null}
+        <Text size="xs" muted>
+          {detail.source}
+          {detail.limited ? ' · 部分记录' : ''}
+        </Text>
+        <Box padding="xs" background="muted" radius="sm" maxHeight={220} scroll="y">
+          <Text size="xs">{detail.text}</Text>
+        </Box>
+        {detail.warnings.map((warning, index) => (
+          <Text key={index} size="xs" tone="warning">
+            {warning}
+          </Text>
+        ))}
+      </Stack>
+
+      {historyOpen ? (
+        <Stack gap="xs">
+          <Text size="xs" weight="semibold">
+            执行历史
+          </Text>
+          {historyError ? <Callout tone="danger">{historyError}</Callout> : null}
+          {historyLoading && !history ? (
+            <Spinner label="读取执行历史" />
+          ) : history ? (
+            <>
+              <Text size="xs" muted>
+                {history.source}
+                {history.limited ? ' · 部分记录' : ''}
+              </Text>
+              <Box padding="xs" background="muted" radius="sm" maxHeight={220} scroll="y">
+                <Text size="xs">{history.text}</Text>
+              </Box>
+              {history.warnings.map((warning, index) => (
+                <Text key={index} size="xs" tone="warning">
+                  {warning}
+                </Text>
+              ))}
+              {history.cursor ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={historyLoading}
+                  onPress={() => void loadRunDetail(selection, 'next')}
+                >
+                  读取后续记录
+                </Button>
+              ) : null}
+            </>
+          ) : (
+            <Button size="xs" variant="ghost" onPress={() => void loadRunDetail(selection, 'history')}>
+              加载执行历史
+            </Button>
+          )}
+        </Stack>
+      ) : null}
+
+      <Stack gap="xs">
+        <Row justify="between" align="center">
+          <Text size="xs" weight="semibold">
+            Router / Executor 往来消息（{detail.messages.length}）
+          </Text>
+          <Button
+            size="xs"
+            variant="ghost"
+            onPress={() =>
+              set(runExpanded, { ...read(runExpanded), [`${detailKey}:messages`]: !messagesOpen })
+            }
+          >
+            {messagesOpen ? '收起' : '展开'}
+          </Button>
+        </Row>
+        {messagesOpen ? (
+          detail.messages.length === 0 ? (
+            <Text size="xs" muted>
+              暂无往来消息。
+            </Text>
+          ) : (
+            <Stack gap="xs">
+              {detail.messages.slice(0, 50).map((message) => (
+                <Box key={message.id} direction="column" gap="xs" padding="xs" background="muted" radius="sm">
+                  <Row justify="between" align="center" gap="xs" wrap>
+                    <Text size="xs" weight="medium" truncate>
+                      {message.subject || '(无主题)'}
+                    </Text>
+                    <Badge tone={message.replied ? 'success' : message.unread ? 'warning' : 'neutral'}>
+                      {messageStatusLabel(message)}
+                    </Badge>
+                  </Row>
+                  <Text size="xs" muted>
+                    {message.from || '?'} → {message.to || '?'} · {message.type || 'status'}
+                    {message.createdAt ? ` · ${message.createdAt}` : ''}
+                  </Text>
+                  <Box padding="xs" background="card" radius="sm" maxHeight={140} scroll="y">
+                    <Text size="xs">{message.body.slice(0, 8000)}</Text>
+                  </Box>
+                </Box>
+              ))}
+              {detail.messages.length > 50 ? (
+                <Text size="xs" muted>
+                  仅展示前 50 条往来消息（共 {detail.messages.length} 条）。
+                </Text>
+              ) : null}
+            </Stack>
+          )
+        ) : null}
+      </Stack>
+    </Stack>
+  )
+}
+
+function BotNeedsYouCardView({ card }: { card: ReviewCard }) {
+  const isBusy = Boolean(read(busyIds)[card.id])
+  const isExpanded = Boolean(read(runExpanded)[card.id])
+  const decisions = card.questionDecisions || []
+  const questionText = card.questionText || card.questionGist || ''
+  const gist = card.questionGist || card.questionText || ''
+  return (
+    <Box direction="column" gap="xs" padding="sm" border="danger" radius="md" background="card">
+      <Row justify="between" align="center" gap="xs">
+        <Text weight="semibold" truncate>
+          {card.title}
+        </Text>
+        <Row gap="xs" align="center">
+          <Badge tone="danger">Needs you</Badge>
+          <Badge tone="neutral">{card.botName || 'Bot'}</Badge>
+          {card.itemNumber !== undefined ? <Badge tone="neutral">#{card.itemNumber}</Badge> : null}
+        </Row>
+      </Row>
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" muted>
+          {card.hostName} / Bot {card.botName || '未知'}
+          {card.itemOwner ? ` / 归属 ${card.itemOwner}` : ''}
+          {card.itemChatTitle ? ` / ${card.itemChatTitle}` : ''}
+        </Text>
+        {card.updatedAt > 0 ? (
+          <Text size="xs" muted>
+            <RelativeTime at={card.updatedAt} muted />
+          </Text>
+        ) : null}
+      </Row>
+      {questionText ? (
+        <Text size="sm" weight="medium">
+          {questionText}
+        </Text>
+      ) : null}
+      {gist && gist !== questionText ? (
+        <Text size="xs" muted>
+          {gist}
+        </Text>
+      ) : null}
+      {card.itemDescription ? (
+        <Text size="xs" muted>
+          {card.itemDescription.length > 240
+            ? `${card.itemDescription.slice(0, 240)}...`
+            : card.itemDescription}
+        </Text>
+      ) : null}
+      {decisions.map((decision, decisionIndex) => (
+        <Stack key={decisionIndex} gap="xs">
+          {decision.question && decision.question !== questionText ? (
+            <Text size="xs" muted>
+              {decision.question}
+            </Text>
+          ) : null}
+          {decision.replies.length > 0 ? (
+            <Row gap="xs" wrap>
+              {decision.replies.map((reply, replyIndex) => (
+                <Badge key={replyIndex} tone={reply.recommended ? 'success' : 'neutral'}>
+                  {reply.recommended ? '推荐 · ' : ''}
+                  {reply.label}
+                </Badge>
+              ))}
+            </Row>
+          ) : null}
+        </Stack>
+      ))}
+      <Row gap="xs" wrap align="center">
+        <Button
+          size="xs"
+          tone="danger"
+          variant="solid"
+          icon="open-external"
+          disabled={isBusy}
+          onPress={() => handleOpen(card.id)}
+        >
+          去处理
+        </Button>
+        <Button size="xs" variant="ghost" onPress={() => toggleRunExpanded(card.id)}>
+          {isExpanded ? '收起详情' : '详情'}
+        </Button>
+        <Text size="xs" muted>
+          在 Bot 对话中回复/处理后，下一次刷新会自动消失
+        </Text>
+      </Row>
+      {isExpanded ? (
+        <Box direction="column" gap="xs" padding="xs" background="muted" radius="sm">
+          {card.questionGist && card.questionText && card.questionGist !== card.questionText ? (
+            <Row gap="xs" align="start" wrap>
+              <Text size="xs" weight="semibold">
+                问题摘要：
+              </Text>
+              <Text size="xs">{card.questionGist}</Text>
+            </Row>
+          ) : null}
+          {card.questionText ? (
+            <Row gap="xs" align="start" wrap>
+              <Text size="xs" weight="semibold">
+                完整问题：
+              </Text>
+              <Text size="xs">{card.questionText}</Text>
+            </Row>
+          ) : null}
+          {card.itemDescription ? (
+            <Box padding="xs" background="card" radius="sm" maxHeight={180} scroll="y">
+              <Text size="xs">{card.itemDescription.slice(0, 8000)}</Text>
+            </Box>
+          ) : null}
+          {decisions.length > 0 ? (
+            <Stack gap="xs">
+              {decisions.map((decision, decisionIndex) => (
+                <Box key={decisionIndex} direction="column" gap="xs" padding="xs" background="card" radius="sm">
+                  <Text size="xs" weight="semibold">
+                    {decision.question || '请选择'}
+                    {decision.multi ? '（可多选）' : ''}
+                  </Text>
+                  {decision.replies.map((reply, replyIndex) => (
+                    <Row key={replyIndex} gap="xs" align="center" wrap>
+                      <Badge tone={reply.recommended ? 'success' : 'neutral'}>
+                        {reply.recommended ? '推荐' : '选项'}
+                      </Badge>
+                      <Text size="xs">{reply.label}</Text>
+                      {reply.detail ? (
+                        <Text size="xs" muted>
+                          {reply.detail}
+                        </Text>
+                      ) : null}
+                    </Row>
+                  ))}
+                </Box>
+              ))}
+            </Stack>
+          ) : null}
+          {card.itemLinks && card.itemLinks.length > 0 ? (
+            <Stack gap="xs">
+              <Text size="xs" weight="semibold">
+                关联
+              </Text>
+              {card.itemLinks.slice(0, 8).map((link, index) => (
+                <Text key={index} size="xs" muted>
+                  {link.kind ? `${link.kind} · ` : ''}
+                  {link.title || link.ref}
+                </Text>
+              ))}
+            </Stack>
+          ) : null}
+          <Text size="xs" muted>
+            对话：{card.itemChatTitle || card.itemChatKind || 'Bot 对话'}
+            {card.itemChatId ? `（${card.itemChatId}）` : ''}
+            {card.questionEventId ? ` · 事件 ${card.questionEventId}` : ''}
+          </Text>
+        </Box>
+      ) : null}
+    </Box>
+  )
+}
+
+function ReviewCardView({ card, showLastReply }: { card: ReviewCard; showLastReply: boolean }) {
   const isBusy = Boolean(read(busyIds)[card.id])
   const isReplying = read(replyingId) === card.id
   const isExpanded = read(expandedId) === card.id
@@ -244,6 +944,12 @@ function ReviewCardView({
   const detailLoading = read(loadingDetail)
   const draft = read(replyDraft)
   const displayTime = card.reviewSinceAt ?? card.updatedAt
+  const isRunCard = Boolean(card.source && card.source !== 'session')
+  const selection = isRunCard ? selectionFromCard(card) : null
+  const runCardExpanded = selection ? Boolean(read(runExpanded)[selection.key]) : false
+  const status = cardTicketLabel(card)
+  const source = sourceLabel(card)
+  const canReply = card.kind === 'chat' || card.source === 'message'
 
   return (
     <Box
@@ -259,16 +965,16 @@ function ReviewCardView({
           {card.title}
         </Text>
         <Row gap="xs" align="center">
+          {source ? <Badge tone="neutral">{source}</Badge> : null}
           {card.isBotChat ? <Badge tone="neutral">Bot</Badge> : null}
-          <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
-            {card.needsDecision ? '需你拍板' : '待审查'}
-          </Badge>
+          <Badge tone={status.tone}>{status.text}</Badge>
         </Row>
       </Row>
 
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
           {card.hostName} / {card.workspace} / {agentLabel(card.agent)}
+          {card.runName ? ` / ${card.runName}` : ''}
         </Text>
         {displayTime > 0 ? (
           <Text size="xs" muted>
@@ -277,8 +983,21 @@ function ReviewCardView({
         ) : null}
       </Row>
 
+      {card.reviewDate ? (
+        <Text size="xs" tone={card.overdue ? 'danger' : 'warning'}>
+          复查日期：{card.reviewDate}
+          {card.overdue ? '（已过期）' : ''}
+        </Text>
+      ) : null}
+
+      {card.dependencies?.length ? (
+        <Text size="xs" tone="warning">
+          未完成依赖：{card.dependencies.join('、')}
+        </Text>
+      ) : null}
+
       {showLastReply && (isExpanded || card.replyPreview) ? (
-        isExpanded ? (
+        isExpanded && !isRunCard ? (
           <Box direction="column" gap="xs" padding="xs" background="muted" radius="sm" maxHeight={260} scroll="y">
             {detailLoading ? <Spinner label="读取完整回复" /> : <Markdown content={detail} />}
           </Box>
@@ -290,7 +1009,19 @@ function ReviewCardView({
       ) : null}
 
       <Row gap="xs" wrap align="center">
-        {!card.needsDecision ? (
+        {!isRunCard && !card.needsDecision ? (
+          <Button
+            size="xs"
+            tone="success"
+            variant="solid"
+            icon="check"
+            disabled={isBusy}
+            onPress={() => handleComplete(card.id)}
+          >
+            确认完成
+          </Button>
+        ) : null}
+        {isRunCard && card.bucket !== 'done' ? (
           <Button
             size="xs"
             tone="success"
@@ -312,7 +1043,7 @@ function ReviewCardView({
         >
           {card.needsDecision ? '去处理' : '去查看'}
         </Button>
-        {card.kind === 'chat' ? (
+        {canReply ? (
           <Button
             size="xs"
             variant="ghost"
@@ -331,9 +1062,32 @@ function ReviewCardView({
             {isReplying ? '收起' : '回复'}
           </Button>
         ) : null}
-        {showLastReply ? (
+        {isRunCard ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={isBusy}
+            onPress={() => selection && toggleRunExpanded(selection.key, selection)}
+          >
+            {runCardExpanded ? '收起详情' : '详情'}
+          </Button>
+        ) : showLastReply ? (
           <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleToggleDetail(card)}>
             {isExpanded ? '收起摘要' : '看全文'}
+          </Button>
+        ) : null}
+        {isRunCard &&
+        card.canReassess &&
+        (card.ticketStatus === 'blocked' ||
+          card.ticketStatus === 'failed' ||
+          card.ticketStatus === 'overdue-pending') ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={isBusy}
+            onPress={() => selection && handleRunAction(selection, 'reassess')}
+          >
+            交给 Router 重新判断
           </Button>
         ) : null}
       </Row>
@@ -344,11 +1098,11 @@ function ReviewCardView({
             <Input
               label="快捷回复"
               labelHidden
-              placeholder="输入回复，回车发送"
+              placeholder={card.source === 'message' ? '输入回复并发送给 Router / 执行者' : '输入回复，回车发送'}
               value={draft}
               disabled={isBusy}
               onChange={(val) => set(replyDraft, val)}
-              onSubmit={() => handleSendReply(card.id)}
+              onSubmit={() => handleSendReply(card)}
             />
           </Box>
           <Button
@@ -356,12 +1110,14 @@ function ReviewCardView({
             tone="accent"
             variant="solid"
             disabled={isBusy || !draft.trim()}
-            onPress={() => handleSendReply(card.id)}
+            onPress={() => handleSendReply(card)}
           >
             发送
           </Button>
         </Row>
       ) : null}
+
+      {isRunCard && selection && runCardExpanded ? <RunDetailView selection={selection} /> : null}
     </Box>
   )
 }
@@ -381,6 +1137,7 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
         : card.activeChildCount > 0
           ? `进行中 / ${card.activeChildCount} 子任务`
           : reviewerTag ?? '进行中'
+  const source = sourceLabel(card)
   return (
     <Box direction="column" gap="xs" padding="sm" border radius="md" background="muted">
       <Row justify="between" align="center" gap="xs">
@@ -388,6 +1145,7 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
           {card.title}
         </Text>
         <Row gap="xs" align="center">
+          {source ? <Badge tone="neutral">{source}</Badge> : null}
           {card.isBotChat ? <Badge tone="neutral">Bot</Badge> : null}
           <Badge tone="accent">{statusLabel}</Badge>
         </Row>
@@ -395,6 +1153,7 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
           {card.hostName} / {card.workspace} / {agentLabel(card.agent)}
+          {card.runName ? ` / ${card.runName}` : ''}
           {card.updatedAt > 0 ? ' / ' : ''}
           {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
         </Text>
@@ -403,6 +1162,562 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
         </Button>
       </Row>
     </Box>
+  )
+}
+
+function runRowView(row: RunRow) {
+  const selection = selectionFromRow(row)
+  const isBusy = Boolean(read(busyIds)[selection.key])
+  const expanded = Boolean(read(runExpanded)[selection.key])
+  const isReplying = read(runReplyKey) === selection.key
+  const draft = read(runReplyDraft)
+  const ticket = runTicketLabel(row.ticketStatus)
+  const kindLabel = row.kind === 'task' ? '工单' : row.kind === 'message' ? '消息' : 'Run'
+  const updatedMs = Date.parse(row.updatedAt || '')
+  const canReply = row.kind === 'message' && row.section !== 'history'
+  return (
+    <Box
+      key={selection.key}
+      direction="column"
+      gap="xs"
+      padding="sm"
+      border={row.section === 'attention' ? (row.ticketStatus === 'blocked' || row.ticketStatus === 'failed' || row.overdue ? 'danger' : 'warning') : row.section === 'history' ? true : true}
+      radius="md"
+      background={row.section === 'history' ? 'muted' : 'card'}
+    >
+      <Row justify="between" align="center" gap="xs">
+        <Text weight="semibold" truncate>
+          {row.title}
+        </Text>
+        <Row gap="xs" align="center">
+          <Badge tone="neutral">{kindLabel}</Badge>
+          {row.unread ? <Badge tone="warning">未读</Badge> : null}
+          <Badge tone={ticket.tone}>{ticket.text}</Badge>
+        </Row>
+      </Row>
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" muted>
+          {row.hostName} / {row.runName} / {row.workspaceName || '未分组工作区'} / {row.projectName || '未分配项目'} /{' '}
+          {agentLabel(row.agent)}
+        </Text>
+        {Number.isFinite(updatedMs) && updatedMs > 0 ? (
+          <Text size="xs" muted>
+            <RelativeTime at={updatedMs} muted />
+          </Text>
+        ) : null}
+      </Row>
+      {row.summary ? (
+        <Text size="xs" muted>
+          {row.summary}
+        </Text>
+      ) : null}
+      {row.reviewDate ? (
+        <Text size="xs" tone={row.overdue ? 'danger' : 'warning'}>
+          复查日期：{row.reviewDate}
+          {row.overdue ? '（已过期）' : ''}
+        </Text>
+      ) : null}
+      {row.dependencies.length > 0 ? (
+        <Text size="xs" tone="warning">
+          未完成依赖：{row.dependencies.join('、')}
+        </Text>
+      ) : null}
+      <Row gap="xs" wrap align="center">
+        <Button
+          size="xs"
+          variant={expanded ? 'outline' : 'ghost'}
+          disabled={isBusy}
+          onPress={() => toggleRunExpanded(selection.key, selection)}
+        >
+          {expanded ? '收起详情' : '详情'}
+        </Button>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon="open-external"
+          disabled={isBusy}
+          onPress={() => void handleRunAction(selection, 'open')}
+        >
+          打开
+        </Button>
+        {row.section !== 'history' ? (
+          <Button
+            size="xs"
+            tone="success"
+            variant="outline"
+            disabled={isBusy}
+            onPress={() => void handleComplete(selection.key)}
+          >
+            确认完成
+          </Button>
+        ) : null}
+        {row.canReassess && row.section === 'attention' ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={isBusy}
+            onPress={() => void handleRunAction(selection, 'reassess')}
+          >
+            交给 Router 重新判断
+          </Button>
+        ) : null}
+        {canReply ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="edit"
+            disabled={isBusy}
+            onPress={() => {
+              if (isReplying) {
+                set(runReplyKey, null)
+                set(runReplyDraft, '')
+              } else {
+                set(runReplyKey, selection.key)
+                set(runReplyDraft, '')
+              }
+            }}
+          >
+            {isReplying ? '收起' : '回复'}
+          </Button>
+        ) : null}
+      </Row>
+      {isReplying ? (
+        <Row gap="xs" align="center">
+          <Box grow>
+            <Input
+              label="回复消息"
+              labelHidden
+              placeholder="输入回复并发送给 Router / 执行者"
+              value={draft}
+              disabled={isBusy}
+              onChange={(val) => set(runReplyDraft, val)}
+              onSubmit={() => void handleRunAction(selection, 'reply', read(runReplyDraft))}
+            />
+          </Box>
+          <Button
+            size="xs"
+            tone="accent"
+            variant="solid"
+            disabled={isBusy || !draft.trim()}
+            onPress={() => void handleRunAction(selection, 'reply', read(runReplyDraft))}
+          >
+            发送
+          </Button>
+        </Row>
+      ) : null}
+      {expanded ? <RunDetailView selection={selection} /> : null}
+    </Box>
+  )
+}
+
+function doctorSummaryText(
+  report: DoctorReport | null,
+  snapshotDoctor: BoardSnapshot['doctor'] | undefined,
+  busy: boolean,
+  error: string
+): string {
+  if (error) return `Doctor 失败：${error}`
+  if (busy) return '正在诊断控制面…'
+  if (report) {
+    const versions = [report.cliVersion ? `CLI ${report.cliVersion}` : '', report.runtimeVersion ? `Runtime ${report.runtimeVersion}` : '']
+      .filter(Boolean)
+      .join(' · ')
+    return `${report.ok ? '控制面正常' : '控制面异常'}${versions ? ` · ${versions}` : ''}`
+  }
+  if (snapshotDoctor) {
+    const versions = [
+      snapshotDoctor.cliVersion ? `CLI ${snapshotDoctor.cliVersion}` : '',
+      snapshotDoctor.runtimeVersion ? `Runtime ${snapshotDoctor.runtimeVersion}` : ''
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    return `${snapshotDoctor.ok ? '控制面正常' : '控制面异常'}${versions ? ` · ${versions}` : ''}`
+  }
+  return '控制面尚未诊断'
+}
+
+function scanSummaryText(
+  scan: import('./osaProtocol').ScanResult | null,
+  snapshotScan: BoardSnapshot['scan'] | undefined
+): string {
+  if (scan?.error) return `队列扫描失败：${scan.error}`
+  if (scan) {
+    const summary = scan.summary
+    return `最近扫描：阻塞 ${summary.blocked} · 待回复 ${summary.unanswered} · 到期 ${summary.overduePending} · 失败 ${summary.failed} · 无 Router ${summary.noRouter}${
+      scan.notificationCount ? ` · 已提醒 ${scan.notificationCount} 次` : ''
+    }`
+  }
+  if (snapshotScan?.error) return `队列扫描失败：${snapshotScan.error}`
+  if (snapshotScan) {
+    const summary = snapshotScan.summary
+    return `最近扫描：阻塞 ${summary.blocked} · 待回复 ${summary.unanswered} · 到期 ${summary.overduePending} · 失败 ${summary.failed} · 无 Router ${summary.noRouter}${
+      snapshotScan.notificationCount ? ` · 已提醒 ${snapshotScan.notificationCount} 次` : ''
+    }`
+  }
+  return '尚未运行队列巡检'
+}
+
+function RunBoardSection({ data }: { data: BoardSnapshot }) {
+  const boardData = read(runBoard)
+  const loadingRuns = read(runLoading)
+  const query = read(runQuery)
+  const groupMode = read(runGroup)
+  const selectedHost = read(runHost)
+  const selectedWorkspace = read(runWorkspace)
+  const selectedProject = read(runProject)
+  const selectedAgent = read(runAgent)
+  const selectedStatus = read(runStatus)
+  const scanBusy = read(runScanBusy)
+  const scan = read(runScanResult)
+  const doctorBusy = read(runDoctorBusy)
+  const doctor = read(runDoctorReport)
+  const doctorError = read(runDoctorError)
+  const includeHistory = data.settings.showCompleted
+
+  const effective: RunBoardSnapshot = boardData || emptyRunBoardSnapshot(data.refreshedAt)
+  const rows = buildRunRows(effective, Date.now())
+  const filteredRows = rows.filter((row) =>
+    runRowMatches(row, {
+      host: selectedHost,
+      workspace: selectedWorkspace,
+      project: selectedProject,
+      agent: selectedAgent,
+      status: selectedStatus,
+      query,
+      includeHistory
+    })
+  )
+  const groups = groupRunRows(filteredRows, groupMode)
+
+  const hostOptions = [
+    { value: ALL, label: '全部主机' },
+    ...data.hosts.map((host) => ({ value: host.key, label: host.name }))
+  ]
+  const workspaceOptions = [
+    { value: ALL, label: '全部工作区' },
+    ...Array.from(
+      new Map(
+        [
+          ...effective.workspaces.map((ws) => [ws.id, ws.name] as const),
+          ...rows.filter((row) => row.workspace).map((row) => [row.workspace, row.workspaceName || row.workspace] as const)
+        ]
+      ).entries()
+    ).map(([value, label]) => ({ value, label }))
+  ]
+  const projectOptions = [
+    { value: ALL, label: '全部项目' },
+    ...Array.from(
+      new Map([
+        ...effective.projects.map((project) => [project.id, project.name] as const),
+        ...rows.filter((row) => row.project).map((row) => [row.project, row.projectName || row.project] as const)
+      ]).entries()
+    ).map(([value, label]) => ({ value, label }))
+  ]
+  const agentOptions = [
+    { value: ALL, label: '全部 Agent' },
+    ...Array.from(
+      new Map([
+        ...effective.agents.map((agent) => [agent.id, agent.name || agent.id] as const),
+        ...rows.filter((row) => row.agent).map((row) => [row.agent, agentLabel(row.agent)] as const)
+      ]).entries()
+    ).map(([value, label]) => ({ value, label }))
+  ]
+  const statusOptions = [
+    { value: ALL, label: '全部状态' },
+    { value: 'blocked', label: '阻塞' },
+    { value: 'failed', label: '失败' },
+    { value: 'overdue-pending', label: '到期复查' },
+    { value: 'unanswered', label: '待回复' },
+    { value: 'ready', label: '就绪' },
+    { value: 'pending', label: '待复查' },
+    { value: 'dispatched', label: '已派发' },
+    { value: 'no-router', label: '无 Router' },
+    ...(includeHistory
+      ? [
+          { value: 'cancelled', label: '已取消' },
+          { value: 'completed', label: '已完成' }
+        ]
+      : [])
+  ]
+  const groupOptions = [
+    { value: 'run', label: '按 Run 分组' },
+    { value: 'project', label: '按项目分组' },
+    { value: 'workspace', label: '按工作区分组' },
+    { value: 'agent', label: '按 Agent 分组' }
+  ]
+  const completedGroups =
+    groupMode === 'run'
+      ? effective.stats.byRun
+      : groupMode === 'project'
+        ? effective.stats.byProject
+        : groupMode === 'workspace'
+          ? effective.stats.byWorkspace
+          : effective.stats.byAgent
+  const completedByKey = new Map(completedGroups.map((group) => [group.key, group.count]))
+  const snapshotDoctor = data.doctor
+  const snapshotScan = data.scan
+  const doctorText = doctorSummaryText(doctor, snapshotDoctor, doctorBusy, doctorError)
+  const scanText = scanSummaryText(scan, snapshotScan)
+  const doctorErrors = doctor?.errors || snapshotDoctor?.errors || []
+  const doctorWarnings = doctor?.warnings || snapshotDoctor?.warnings || []
+  const scanItems = scan?.summary.items || []
+  const runWarnings = effective.warnings
+
+  return (
+    <Stack gap="sm">
+      <Separator />
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" align="center" wrap>
+          <Heading level={3}>Run / 工单</Heading>
+          <Badge tone="neutral">Run {effective.stats.totalRuns}</Badge>
+          {effective.stats.completedTasks > 0 ? (
+            <Badge tone="success">已完成 {effective.stats.completedTasks}</Badge>
+          ) : null}
+          {effective.stats.activeTasks > 0 ? (
+            <Badge tone="accent">活动 {effective.stats.activeTasks}</Badge>
+          ) : null}
+        </Row>
+        <IconButton
+          icon="refresh"
+          label="刷新 Run / 工单"
+          tooltip="重新读取 Run / 工单并刷新缓存"
+          size="xs"
+          variant="ghost"
+          onPress={() => void fetchRuns(true)}
+        />
+      </Row>
+
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" muted>
+          {doctorText}
+        </Text>
+        <Button size="xs" variant="outline" disabled={doctorBusy} onPress={() => void fetchDoctor(true)}>
+          {doctorBusy ? '诊断中…' : '运行诊断'}
+        </Button>
+      </Row>
+
+      {doctor ? (
+        <Stack gap="xs">
+          <Text size="xs" muted>
+            manifest {doctor.manifest.version} · engines {doctor.manifest.engines}（
+            {doctor.manifest.compatible ? '兼容' : '不兼容'}） · bundle{' '}
+            {doctor.bundle.applicable ? (doctor.bundle.ok ? '完整' : '异常') : '不适用'} · storage schema{' '}
+            {doctor.storage.schemaVersion}/{doctor.storage.supported}
+            {doctor.storage.readOnly ? '（只读）' : ''} · host API{' '}
+            {doctor.host.api ? `${doctor.host.api.major}.${doctor.host.api.minor}` : '未知'}（缺失{' '}
+            {doctor.host.missing.length}）
+          </Text>
+          {doctorErrors.slice(0, 3).map((error, index) => (
+            <Text key={`de-${index}`} size="xs" tone="danger">
+              {error}
+            </Text>
+          ))}
+          {doctorWarnings.slice(0, 3).map((warning, index) => (
+            <Text key={`dw-${index}`} size="xs" tone="warning">
+              {warning}
+            </Text>
+          ))}
+        </Stack>
+      ) : snapshotDoctor && (snapshotDoctor.errors.length > 0 || snapshotDoctor.warnings.length > 0) ? (
+        <Stack gap="xs">
+          {snapshotDoctor.errors.slice(0, 2).map((error, index) => (
+            <Text key={`sde-${index}`} size="xs" tone="danger">
+              {error}
+            </Text>
+          ))}
+          {snapshotDoctor.warnings.slice(0, 2).map((warning, index) => (
+            <Text key={`sdw-${index}`} size="xs" tone="warning">
+              {warning}
+            </Text>
+          ))}
+        </Stack>
+      ) : null}
+
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" muted>
+          {scanText}
+        </Text>
+        <Button size="xs" variant="outline" disabled={scanBusy} onPress={() => void handleScanNow()}>
+          {scanBusy ? '扫描中…' : '立即扫描'}
+        </Button>
+      </Row>
+
+      {scanItems.length > 0 ? (
+        <Stack gap="xs">
+          {scanItems.slice(0, 5).map((item) => (
+            <Text key={item.key} size="xs" muted>
+              · {item.title}
+              {item.detail ? `：${item.detail}` : ''}
+            </Text>
+          ))}
+          {scan?.summary.itemsTruncated || scanItems.length > 5 ? (
+            <Text size="xs" muted>
+              另有 {Math.max(0, scan!.summary.total - 5)} 项巡检发现，详见卡片与 Run 列表。
+            </Text>
+          ) : null}
+        </Stack>
+      ) : null}
+
+      {effective.cache?.truncated ? (
+        <Callout tone="warning" title="缓存已裁剪">
+          <Text size="xs">
+            显示最近 {effective.runs.length} 个 Run（优先当前范围/展开项）；省略 {effective.cache.omittedRuns} 个 Run、
+            {effective.cache.omittedTasks} 个任务、{effective.cache.omittedMessages} 条消息、
+            {effective.cache.omittedWorkers} 个执行记录、{effective.cache.omittedWorkspaces} 个工作区。
+          </Text>
+        </Callout>
+      ) : null}
+
+      {runWarnings.length > 0 && data.warnings.length === 0 ? (
+        <Callout tone="warning" title="部分主机 Run / 工单读取异常">
+          <Stack gap="xs">
+            {runWarnings.slice(0, 4).map((warning, index) => (
+              <Text key={index} size="xs">
+                {warning}
+              </Text>
+            ))}
+          </Stack>
+        </Callout>
+      ) : null}
+
+      <Box>
+        <Input
+          type="search"
+          label="搜索 Run / 工单"
+          labelHidden
+          placeholder="搜索任务标题、spec、result、消息正文…"
+          value={query}
+          maxLength={500}
+          onChange={(value) => {
+            set(runQuery, value)
+            if (searchTimer) clearTimeout(searchTimer)
+            searchTimer = setTimeout(() => {
+              void fetchRuns(false)
+            }, 300)
+          }}
+          onSubmit={() => void fetchRuns(false)}
+        />
+      </Box>
+
+      <Row gap="xs" wrap align="center">
+        <Box grow minWidth={0}>
+          <Select
+            label="Run 筛选主机"
+            labelHidden
+            value={selectedHost}
+            options={hostOptions}
+            onChange={(value) => set(runHost, value)}
+          />
+        </Box>
+        <Box grow minWidth={0}>
+          <Select
+            label="Run 筛选工作区"
+            labelHidden
+            value={selectedWorkspace}
+            options={workspaceOptions}
+            onChange={(value) => set(runWorkspace, value)}
+          />
+        </Box>
+        <Box grow minWidth={0}>
+          <Select
+            label="Run 筛选项目"
+            labelHidden
+            value={selectedProject}
+            options={projectOptions}
+            onChange={(value) => set(runProject, value)}
+          />
+        </Box>
+        <Box grow minWidth={0}>
+          <Select
+            label="Run 筛选 Agent"
+            labelHidden
+            value={selectedAgent}
+            options={agentOptions}
+            onChange={(value) => set(runAgent, value)}
+          />
+        </Box>
+        <Box grow minWidth={0}>
+          <Select
+            label="Run 筛选状态"
+            labelHidden
+            value={selectedStatus}
+            options={statusOptions}
+            onChange={(value) => set(runStatus, value)}
+          />
+        </Box>
+        <Box grow minWidth={0}>
+          <Select
+            label="Run 分组"
+            labelHidden
+            value={groupMode}
+            options={groupOptions}
+            onChange={(value) => set(runGroup, value as RunGroupMode)}
+          />
+        </Box>
+      </Row>
+
+      {effective.stats.completedTasks > 0 ? (
+        <Text size="xs" muted>
+          已完成统计：{effective.stats.completedTasks} 项
+          {completedGroups.length > 0
+            ? `（${completedGroups
+                .slice(0, 6)
+                .map((group) => `${group.label} ${group.count}`)
+                .join(' · ')}${completedGroups.length > 6 ? ' · …' : ''}）`
+            : ''}
+        </Text>
+      ) : null}
+
+      {loadingRuns && !boardData ? (
+        <Row gap="xs" align="center">
+          <Spinner label="加载 Run / 工单" />
+          <Text size="xs" muted>
+            正在读取 Run / 工单…
+          </Text>
+        </Row>
+      ) : groups.length === 0 ? (
+        <EmptyState
+          icon="layers"
+          title="当前范围没有匹配的 Run / 工单"
+          description="可调整搜索词、主机/工作区/项目/Agent/状态筛选，或运行诊断与队列巡检。"
+        />
+      ) : (
+        <Stack gap="md">
+          {groups.map((group) => {
+            const completed = completedByKey.get(group.key) || 0
+            return (
+              <Stack key={group.key} gap="xs">
+                <Row justify="between" align="center" gap="xs">
+                  <Text size="xs" weight="semibold" truncate>
+                    {group.name}
+                  </Text>
+                  <Text size="xs" muted>
+                    {group.rows.length} 项
+                    {completed > 0 ? ` · 已完成 ${completed}` : ''}
+                  </Text>
+                </Row>
+                <Stack gap="xs">{group.rows.map((row) => runRowView(row))}</Stack>
+              </Stack>
+            )
+          })}
+        </Stack>
+      )}
+
+      {effective.more ? (
+        <Button
+          size="xs"
+          variant="ghost"
+          disabled={loadingRuns}
+          onPress={() => {
+            const next = read(runLimit) + 40
+            set(runLimit, next)
+            void fetchRuns(true, next)
+          }}
+        >
+          加载更早的 Run（已读取 {effective.runs.length} 个）
+        </Button>
+      ) : null}
+    </Stack>
   )
 }
 
@@ -437,7 +1752,11 @@ export default function Panel() {
       notifyOnReviewReady: false,
       includeRemoteHosts: true,
       includeBots: true,
-      hiddenWorkspaces: []
+      hiddenWorkspaces: [],
+      queueScanEvery: '1h',
+      notifyOnBlocked: true,
+      notifyOnOverdue: true,
+      notifyOnFailed: true
     },
     counts: { review: 0, working: 0, done: 0 },
     refreshedAt: 0,
@@ -495,7 +1814,6 @@ export default function Panel() {
     })
   ]
 
-  // Derive effectiveWorkspace strictly from validFilter so dropdown and list never disagree.
   const validFilter = wsOptions.some((o) => o.value === selectedWs) ? selectedWs : ALL_WORKSPACES
   const effectiveWorkspace =
     validFilter === FOCUSED_WORKSPACE
@@ -511,6 +1829,8 @@ export default function Panel() {
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
   const workingCards = visibleCards.filter((c) => c.bucket === 'working')
   const doneCards = visibleCards.filter((c) => c.bucket === 'done')
+  const botNeedsYouCards = reviewCards.filter((c) => c.source === 'bot-item')
+  const urgentCount = data.runSummary?.urgent ?? 0
 
   return (
     <Stack gap="md">
@@ -518,15 +1838,19 @@ export default function Panel() {
         <Row gap="xs" align="center" wrap>
           <Heading level={2}>审查看板</Heading>
           <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
+          {urgentCount > 0 ? <Badge tone="danger">紧急 {urgentCount}</Badge> : null}
           {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
         </Row>
         <IconButton
           icon="refresh"
           label="刷新看板"
-          tooltip="立即重新同步对话状态"
+          tooltip="立即重新同步对话与 Run / 工单状态"
           size="xs"
           variant="ghost"
-          onPress={() => fetchBoard(true)}
+          onPress={() => {
+            void fetchBoard(true)
+            void fetchRuns(true)
+          }}
         />
       </Row>
 
@@ -585,12 +1909,35 @@ export default function Panel() {
       ) : null}
 
       <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Heading level={3}>待我审查</Heading>
+        <Row justify="between" align="center" gap="xs">
+          <Row gap="xs" align="center">
+            <Heading level={3}>待我审查</Heading>
+            {botNeedsYouCards.length > 0 ? (
+              <Badge tone="danger">Needs you {botNeedsYouCards.length}</Badge>
+            ) : null}
+          </Row>
           <Text size="xs" muted>
             {reviewCards.length} 条
           </Text>
         </Row>
+
+        {botNeedsYouCards.length > 0 ? (
+          <Callout tone="warning" title={`Bot 需要你确认（${botNeedsYouCards.length}）`} icon="bell">
+            <Stack gap="xs">
+              {botNeedsYouCards.slice(0, 3).map((card) => (
+                <Text key={card.id} size="xs">
+                  {card.botName || 'Bot'} · {card.title}
+                  {card.questionGist ? `：${card.questionGist}` : ''}
+                </Text>
+              ))}
+              {botNeedsYouCards.length > 3 ? (
+                <Text size="xs" muted>
+                  另有 {botNeedsYouCards.length - 3} 条待确认。
+                </Text>
+              ) : null}
+            </Stack>
+          </Callout>
+        ) : null}
 
         {reviewCards.length === 0 ? (
           <EmptyState
@@ -599,7 +1946,7 @@ export default function Panel() {
             description={
               effectiveWorkspace && hostScopedReviewCount > 0
                 ? `其他工作区还有 ${hostScopedReviewCount} 条待审查对话。`
-                : '助手回复后会自动停在这里，直到你回复或手动点「确认完成」。'
+                : '助手回复或 Run 工单需要处理时会自动停在这里，直到你回复或手动点「确认完成」。'
             }
           >
             {effectiveWorkspace && hostScopedReviewCount > 0 ? (
@@ -610,9 +1957,13 @@ export default function Panel() {
           </EmptyState>
         ) : (
           <Stack gap="xs">
-            {reviewCards.map((card) => (
-              <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
-            ))}
+            {reviewCards.map((card) =>
+              card.source === 'bot-item' ? (
+                <BotNeedsYouCardView key={card.id} card={card} />
+              ) : (
+                <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
+              )
+            )}
           </Stack>
         )}
       </Stack>
@@ -640,6 +1991,8 @@ export default function Panel() {
         )}
       </Stack>
 
+      <RunBoardSection data={data} />
+
       {data.settings.showCompleted ? (
         <Stack gap="xs">
           <Separator />
@@ -655,9 +2008,12 @@ export default function Panel() {
                   return (
                     <Row key={card.id} justify="between" align="center" gap="xs">
                       <Stack gap="none">
-                        <Text size="xs" truncate>
-                          {card.title}
-                        </Text>
+                        <Row gap="xs" align="center">
+                          {sourceLabel(card) ? <Badge tone="neutral">{sourceLabel(card)}</Badge> : null}
+                          <Text size="xs" truncate>
+                            {card.title}
+                          </Text>
+                        </Row>
                         <Text size="xs" muted>
                           {card.hostName} / {card.workspace} / {agentLabel(card.agent)}
                         </Text>
