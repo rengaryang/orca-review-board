@@ -144,6 +144,8 @@ export interface ReviewCard {
   /** Run / ticket fields (present on cards derived from Orca orchestration Runs). */
   /** Old Run/ticket history; never mixed into the main review queue or counts. */
   historical?: boolean
+  /** Blocked/failed/overdue task whose execution window ended and was auto-archived. */
+  lost?: boolean
   runId?: string
   runName?: string
   taskId?: string
@@ -305,6 +307,7 @@ export interface ActionResult {
   message?: string
   snapshot?: BoardSnapshot
   receipt?: string
+  cleaned?: number
 }
 
 export interface ReplyDetailResult {
@@ -370,6 +373,10 @@ declare module 'orca' {
     'runs.scan': {
       input: { reason?: 'manual' | 'scheduled' | 'event' | 'startup'; force?: boolean } | undefined
       output: ScanResult
+    }
+    'runs.clean': {
+      input: Record<string, never> | undefined
+      output: ActionResult
     }
     'runs.doctor': {
       input: { force?: boolean } | undefined

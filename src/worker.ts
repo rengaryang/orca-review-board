@@ -58,11 +58,13 @@ import {
   type RunCardDescriptor,
   type RunStats,
   type ScanResult,
-  type ScanSummary
+  type ScanSummary,
+  workerWindowEnded
 } from './osaProtocol'
 import {
   buildRunDescriptors,
   buildScanItems,
+  cleanRunCards,
   confirmRunCard,
   filterRunSnapshotForQuery,
   isRunCardId,
@@ -1868,6 +1870,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const workspace =
         worker?.workspace || resolved.run.workers.find((candidate) => candidate.workspace)?.workspace || ''
       const handle = worker?.terminal || resolved.task?.assignee || resolved.coordinatorHandle || resolved.run.handle
+      const windowEnded = worker
+        ? workerWindowEnded(worker)
+        : resolved.run.workers.length > 0 && resolved.run.workers.every((candidate) => workerWindowEnded(candidate))
+      const endedMessage =
+        '执行窗口已结束/已释放，无法跳转到原窗口；可查看详情或在 Run / 工单中确认完成'
+      const headlessMessage =
+        '远端没有可定位的执行窗口（可能为 headless 环境），无法跳转；可查看详情或在 Run / 工单中确认完成'
       if (host.key === LOCAL_HOST) {
         const matchingSession = liveSessions.find(
           (session) =>
@@ -1899,18 +1908,42 @@ export default function activate(orca: OrcaWorkerApi): void {
             )
           if (target) {
             const opened = await orca.host.call('workspace.open', { workspaceId: target.id })
-            if (opened?.opened) return { ok: true, message: `已打开工作区「${target.name}」` }
+            if (opened?.opened) {
+              return {
+                ok: true,
+                message: windowEnded
+                  ? `执行窗口已结束/已释放，已打开工作区「${target.name}」；可查看详情或在 Run / 工单中确认完成`
+                  : `已打开工作区「${target.name}」`
+              }
+            }
           }
         } catch (err) {
           orca.log(`openRunSelection workspace.open failed: ${(err as Error).message}`)
         }
+        if (windowEnded) return { ok: false, message: endedMessage }
         return { ok: false, message: '没有可定位的窗口或工作区' }
+      }
+      if (windowEnded) {
+        if (workspace) {
+          try {
+            await osaCli.activateWorktree(host.key, workspace)
+            return {
+              ok: true,
+              message:
+                '执行窗口已结束/已释放，无法跳转到原窗口；已激活仍存在的远端工作区，可查看详情或在 Run / 工单中确认完成'
+            }
+          } catch (err) {
+            orca.log(`openRunSelection worktree.activate failed: ${(err as Error).message}`)
+          }
+        }
+        return { ok: false, message: endedMessage }
       }
       if (handle) {
         try {
           await osaCli.switchTerminal(host.key, handle)
           return { ok: true, message: '已切换到远端执行者窗口' }
-        } catch {
+        } catch (err) {
+          orca.log(`openRunSelection terminal.switch failed: ${(err as Error).message}`)
           // Try activating the worktree next.
         }
       }
@@ -1918,11 +1951,15 @@ export default function activate(orca: OrcaWorkerApi): void {
         try {
           await osaCli.activateWorktree(host.key, workspace)
           return { ok: true, message: '已激活远端工作区' }
-        } catch {
-          // Fall through with a clear message.
+        } catch (err) {
+          orca.log(`openRunSelection worktree.activate failed: ${(err as Error).message}`)
         }
       }
-      return { ok: false, message: '未能自动定位远端工作区，请在对应环境打开工作区' }
+      if (!handle && !workspace) return { ok: false, message: headlessMessage }
+      return {
+        ok: false,
+        message: '未能自动定位远端执行窗口或工作区（窗口可能已结束/已释放或为 headless 环境）；可查看详情或在 Run / 工单中确认完成'
+      }
     } catch (err) {
       return { ok: false, message: errorMessage(err, '打开失败') }
     }
@@ -2073,6 +2110,59 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('runs.scan', (input) =>
     enqueueScan(input?.reason || 'manual', input?.force === true)
   )
+
+  orca.panels.handle('runs.clean', async () => {
+    const outcome = await serial(async () => {
+      await ensureRunStateLoaded()
+      const now = Date.now()
+      const { descriptors } = buildRunDescriptors(
+        latestRunSnapshot.runs,
+        latestRunSnapshot.workspaces,
+        latestRunSnapshot.projects,
+        now,
+        timing.runHistoryMaxAgeMs
+      )
+      const cleaned = cleanRunCards(runStore, descriptors, { now })
+      if (cleaned.cleanedIds.length === 0) {
+        return {
+          ok: true as const,
+          cleaned: 0,
+          message: '没有可清理的项',
+          snapshot: await buildSnapshot(await loadStore(), await readSettings())
+        }
+      }
+      runStore = cleaned.store
+      lastRunDescriptors = descriptors
+      const reconciled = reconcileRunCards(runStore, descriptors, { now, bootstrapped: true })
+      runStore = reconciled.store
+      lastRunCards = reconciled.cards
+      try {
+        await persistRunStore()
+      } catch (err) {
+        return { ok: false as const, cleaned: 0, message: errorMessage(err, '保存清理结果失败') }
+      }
+      if (scanRecord) {
+        const items = latestRunSnapshot.runs.length
+          ? buildScanItems(latestRunSnapshot, now, runStore.records, timing.runHistoryMaxAgeMs)
+          : []
+        scanRecord = { ...scanRecord, summary: summarizeScanItems(items) }
+        try {
+          await orca.storage.set(SCAN_KEY, scanRecord as unknown as Record<string, never>)
+        } catch {
+          // Best effort refresh of the persisted scan summary.
+        }
+      }
+      return {
+        ok: true as const,
+        cleaned: cleaned.cleanedIds.length,
+        message: `已清理 ${cleaned.cleanedIds.length} 项`,
+        snapshot: await buildSnapshot(await loadStore(), await readSettings())
+      }
+    })
+    if (!outcome.ok) return outcome
+    await emitSnapshot(outcome.snapshot)
+    return outcome
+  })
 
   orca.panels.handle('runs.doctor', (input) => performDoctor(input?.force === true))
 
