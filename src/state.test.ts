@@ -97,6 +97,29 @@ describe('review state machine', () => {
     assert.equal(reopened.records['task-2'].bucket, 'review')
   })
 
+  test('applyWorktreeHierarchy marks sessions in the active worktree for located-chat feedback', () => {
+    const enriched = applyWorktreeHierarchy(
+      [
+        session({ id: 's-active', worktreeId: 'wt-active', paneKey: 'p-active' }),
+        session({ id: 's-other', worktreeId: 'wt-other', paneKey: 'p-other' })
+      ],
+      [
+        {
+          worktreeId: 'wt-active',
+          isActive: true,
+          agents: [{ orcaSessionId: 's-active', paneKey: 'p-active', state: 'done' }]
+        },
+        {
+          worktreeId: 'wt-other',
+          isActive: false,
+          agents: [{ orcaSessionId: 's-other', paneKey: 'p-other', state: 'done' }]
+        }
+      ]
+    )
+    assert.equal(enriched.find((s) => s.id === 's-active')?.workspaceActive, true)
+    assert.equal(enriched.find((s) => s.id === 's-other')?.workspaceActive, undefined)
+  })
+
   test('sending a reply moves card back to working and next done enters review', () => {
     const s1 = session({ id: 'task-3', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '初稿完成' })
     const init = reconcileSessions(emptyStore(), [s1], { now: 2000, seedExistingDoneOnFirstRun: false })
@@ -379,7 +402,7 @@ describe('review state machine', () => {
     assert.equal(r1.store.records[leadId].bucket, 'working')
 
     // Step 2: 架构主控 replied status to 总控助手, handed off to 官网主控, then received status back from 官网主控.
-    // 总控助手 woke up, synthesized, and finished for human review.
+    // 总控助手 woke up, synthesized, and auto-completed (Bot chats need no manual confirmation).
     const step2Sessions = applyWorktreeHierarchy(
       [
         session({
@@ -467,7 +490,7 @@ describe('review state machine', () => {
     )
 
     const r2 = reconcileSessions(r1.store, step2Sessions, { now: 1_660_000, seedExistingDoneOnFirstRun: true })
-    assert.equal(r2.store.records[botId].bucket, 'review')
+    assert.equal(r2.store.records[botId].bucket, 'done')
     assert.equal(r2.store.records[leadId].bucket, 'done')
     assert.equal(r2.store.records[siteId].bucket, 'done')
   })
@@ -724,7 +747,7 @@ describe('review state machine', () => {
     assert.equal(bot.lastIncomingDelegationAt, undefined)
 
     const res = reconcileSessions(emptyStore(), sessions, { now: 5_065_000, seedExistingDoneOnFirstRun: false })
-    assert.equal(res.store.records[botId].bucket, 'review')
+    assert.equal(res.store.records[botId].bucket, 'done')
     assert.equal(res.store.records[workerId].bucket, 'done')
   })
 
@@ -1280,7 +1303,7 @@ describe('review state machine', () => {
     const r2 = reconcileSessions(pollutedStore, phase2, { now: 10_125_000, seedExistingDoneOnFirstRun: true })
     assert.equal(r2.store.records[subCoordId].bucket, 'done')
     assert.equal(r2.store.records[leafWorkerId].bucket, 'done')
-    assert.equal(r2.store.records[botId].bucket, 'review')
+    assert.equal(r2.store.records[botId].bucket, 'done')
 
     // Phase 3: If the user later types a brand-new direct human prompt into the kept-open supervised worker, it MUST enter review!
     const phase3 = phase2.map((s) =>
@@ -1585,7 +1608,7 @@ describe('review state machine', () => {
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
   })
 
-  test('Bot-to-Bot mail from local or paired servers stays out of human review while direct human turns still surface', () => {
+  test('Bot-to-Bot mail from local or paired servers stays out of human review and Bot completions auto-done', () => {
     const botId = 'b1000001-1111-4111-8111-000000000001'
     const fromRemoteBot = applyWorktreeHierarchy(
       [
@@ -1659,7 +1682,8 @@ describe('review state machine', () => {
     const r2 = reconcileSessions(r1.store, fromLocalBot, { now: 9_300, seedExistingDoneOnFirstRun: false })
     assert.equal(r2.store.records[`cndev::${botId}`].bucket, 'done')
 
-    // A direct human prompt on the same Bot chat overwrites the mail envelope and returns to review.
+    // A direct human prompt on the same Bot chat overwrites the mail envelope; when the Bot finishes,
+    // it auto-completes without waiting for manual confirmation.
     const humanTurn = applyWorktreeHierarchy(
       [
         session({
@@ -1694,7 +1718,7 @@ describe('review state machine', () => {
       9_600
     )
     const r3 = reconcileSessions(r2.store, humanTurn, { now: 9_600, seedExistingDoneOnFirstRun: false })
-    assert.equal(r3.store.records[`cndev::${botId}`].bucket, 'review')
+    assert.equal(r3.store.records[`cndev::${botId}`].bucket, 'done')
   })
 
   test('env-scoped ids keep identical session ids on local and paired hosts independent in state and cards', () => {
@@ -1720,11 +1744,11 @@ describe('review state machine', () => {
     })
     const r1 = reconcileSessions(emptyStore(), [local, remote], { now: 3_100, seedExistingDoneOnFirstRun: false })
     assert.equal(r1.store.records['local::same-id'].bucket, 'review')
-    assert.equal(r1.store.records['cndev::same-id'].bucket, 'review')
+    assert.equal(r1.store.records['cndev::same-id'].bucket, 'done')
 
     const afterLocalDone = markCardDone(r1.store, local, 3_200)
     assert.equal(afterLocalDone.records['local::same-id'].bucket, 'done')
-    assert.equal(afterLocalDone.records['cndev::same-id'].bucket, 'review')
+    assert.equal(afterLocalDone.records['cndev::same-id'].bucket, 'done')
 
     const built = buildCards(afterLocalDone, [local, remote], [])
     const localCard = built.cards.find((c) => c.id === 'local::same-id')!
@@ -1733,7 +1757,7 @@ describe('review state machine', () => {
     assert.equal(localCard.env, 'local')
     assert.equal(localCard.hostName, '本机')
     assert.equal(localCard.isBotChat, false)
-    assert.equal(remoteCard.bucket, 'review')
+    assert.equal(remoteCard.bucket, 'done')
     assert.equal(remoteCard.env, 'cndev')
     assert.equal(remoteCard.hostName, 'cndev')
     assert.equal(remoteCard.isBotChat, true)
@@ -1854,6 +1878,179 @@ describe('review state machine', () => {
     const home2 = fromWorktreeWorker.find((s) => s.id === botHome)!
     assert.equal(home2.promptMailFromBotName, undefined)
     const r2 = reconcileSessions(r1.store, fromWorktreeWorker, { now: 6_100, seedExistingDoneOnFirstRun: false })
+    assert.equal(r2.store.records[botHome].bucket, 'done')
+    assert.equal(r2.store.records[worker].bucket, 'review')
+  })
+
+  test('Bot conversations auto-done on normal completion while blocked/waiting and non-Bot chats keep review', () => {
+    const botHome = 'd1000001-1111-4111-8111-000000000001'
+    const botTask = 'd1000001-1111-4111-8111-000000000002'
+    const botByFlag = 'd1000001-1111-4111-8111-000000000003'
+    const plain = 'd1000001-1111-4111-8111-000000000004'
+
+    const botHomeSession = session({
+      id: botHome,
+      workspace: 'mac-work',
+      repo: 'Bots',
+      botName: 'mac-work',
+      isBotChat: true,
+      rawState: 'done',
+      lastAssistantMessage: 'Home 已完成本轮处理。',
+      updatedAt: 1_000
+    })
+    const botTaskSession = session({
+      id: botTask,
+      workspace: 'mac-work',
+      repo: 'Bots',
+      botName: 'mac-work',
+      rawState: 'done',
+      lastAssistantMessage: '任务对话已回复完成。',
+      updatedAt: 1_100
+    })
+    const botByFlagSession = session({
+      id: botByFlag,
+      workspace: '其他工作区',
+      repo: 'web-client',
+      isBotChat: true,
+      rawState: 'done',
+      lastAssistantMessage: '标记为 Bot 对话的完成态。',
+      updatedAt: 1_200
+    })
+    const plainSession = session({
+      id: plain,
+      workspace: '前端改版',
+      repo: 'web-client',
+      rawState: 'done',
+      lastAssistantMessage: '普通会话回复，等待人工验收。',
+      updatedAt: 1_300
+    })
+    const all = [botHomeSession, botTaskSession, botByFlagSession, plainSession]
+
+    const r1 = reconcileSessions(
+      { version: 1, bootstrapped: true, records: {} },
+      all,
+      { now: 1_400, seedExistingDoneOnFirstRun: false }
+    )
+    assert.equal(r1.store.records[botHome].bucket, 'done')
+    assert.equal(r1.store.records[botTask].bucket, 'done')
+    assert.equal(r1.store.records[botByFlag].bucket, 'done')
+    assert.equal(r1.store.records[plain].bucket, 'review')
+    assert.deepEqual(
+      r1.newlyInReview.map((s) => s.id),
+      [plain]
+    )
+    const built = buildCards(r1.store, all, [])
+    assert.equal(built.counts.review, 1)
+    assert.equal(built.counts.done, 3)
+    assert.equal(built.cards.find((card) => card.id === botHome)?.bucket, 'done')
+
+    // Blocked or waiting Bot chats still need a human decision and surface in review immediately.
+    const blocked = { ...botHomeSession, rawState: 'blocked' as const, updatedAt: 2_000 }
+    const r2 = reconcileSessions(r1.store, [blocked], { now: 2_000, seedExistingDoneOnFirstRun: true })
     assert.equal(r2.store.records[botHome].bucket, 'review')
+    assert.equal(r2.store.records[botHome].lastRawState, 'blocked')
+    assert.equal(r2.newlyInReview.length, 1)
+    const waiting = { ...botHomeSession, rawState: 'waiting' as const, updatedAt: 2_100 }
+    const r3 = reconcileSessions(r2.store, [waiting], { now: 2_100, seedExistingDoneOnFirstRun: true })
+    assert.equal(r3.store.records[botHome].bucket, 'review')
+
+    // A Bot turn that starts from a direct human prompt still auto-dones once done (pendingHumanTurn does not block it).
+    const working = session({
+      id: botTask,
+      workspace: 'mac-work',
+      repo: 'Bots',
+      botName: 'mac-work',
+      rawState: 'working',
+      prompt: '帮我确认一下构建结果',
+      stateStartedAt: 2_000,
+      updatedAt: 2_000,
+      lastAssistantMessage: ''
+    })
+    const rw = reconcileSessions(emptyStore(), [working], { now: 2_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(rw.store.records[botTask].bucket, 'working')
+    assert.equal(rw.store.records[botTask].pendingHumanTurn, true)
+    const finished = { ...working, rawState: 'done' as const, updatedAt: 3_000, lastAssistantMessage: '构建结果正常。' }
+    const rd = reconcileSessions(rw.store, [finished], { now: 3_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(rd.store.records[botTask].bucket, 'done')
+    assert.equal(rd.store.records[botTask].pendingHumanTurn, false)
+    assert.equal(rd.newlyInReview.length, 0)
+  })
+
+  test('legacy Bot review records migrate to done while manual reopen and grace windows stay intact', () => {
+    const botId = 'd2000001-1111-4111-8111-000000000001'
+    const base = session({
+      id: botId,
+      workspace: 'mac-work',
+      repo: 'Bots',
+      botName: 'mac-work',
+      isBotChat: true,
+      rawState: 'done',
+      lastAssistantMessage: '回复完成。',
+      updatedAt: 1_000
+    })
+    const seeded = reconcileSessions(emptyStore(), [base], { now: 1_000, seedExistingDoneOnFirstRun: false }).store
+    assert.equal(seeded.records[botId].bucket, 'done')
+
+    // Simulate a legacy review record persisted before Bot auto-done existed.
+    const legacy = {
+      ...seeded,
+      records: {
+        ...seeded.records,
+        [botId]: { ...seeded.records[botId], bucket: 'review' as const, reviewSinceAt: 1_000 }
+      }
+    }
+    const migrated = reconcileSessions(legacy, [base], { now: 2_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(migrated.store.records[botId].bucket, 'done')
+    assert.equal(migrated.store.records[botId].reviewSinceAt, null)
+    assert.equal(migrated.newlyInReview.length, 0)
+    assert.equal(buildCards(migrated.store, [base], []).cards[0].bucket, 'done')
+
+    // Manual reopen still pins the Bot card to review across refreshes until a newer reply arrives.
+    const reopened = reopenCardToReview(migrated.store, base, 3_000)
+    assert.equal(reopened.records[botId].bucket, 'review')
+    const kept = reconcileSessions(reopened, [base], { now: 4_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(kept.store.records[botId].bucket, 'review')
+    const replied = { ...base, updatedAt: 5_000, lastAssistantMessage: '新回复已完成。' }
+    const afterReply = reconcileSessions(kept.store, [replied], { now: 5_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(afterReply.store.records[botId].bucket, 'done')
+
+    // Child handoff grace window still holds the Bot in working briefly before auto-done.
+    const waitingForChild = session({
+      id: botId,
+      workspace: 'mac-work',
+      repo: 'Bots',
+      botName: 'mac-work',
+      isBotChat: true,
+      rawState: 'done',
+      activeChildCount: 1,
+      lastAssistantMessage: '阶段进展',
+      updatedAt: 6_000
+    })
+    const g1 = reconcileSessions(emptyStore(), [waitingForChild], { now: 6_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(g1.store.records[botId].bucket, 'working')
+    assert.equal(g1.store.records[botId].waitingForChildren, true)
+    const childDone = { ...waitingForChild, activeChildCount: 0, updatedAt: 6_500 }
+    const g2 = reconcileSessions(g1.store, [childDone], { now: 6_500, seedExistingDoneOnFirstRun: true })
+    assert.equal(g2.store.records[botId].bucket, 'working')
+    const g3 = reconcileSessions(g2.store, [childDone], { now: 6_500 + 50_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(g3.store.records[botId].bucket, 'done')
+
+    // Quick-reply grace window still holds working briefly before auto-done.
+    const quickBase = session({
+      id: botId,
+      workspace: 'mac-work',
+      repo: 'Bots',
+      botName: 'mac-work',
+      isBotChat: true,
+      rawState: 'done',
+      lastAssistantMessage: '旧回复',
+      updatedAt: 7_000
+    })
+    const quickStore = { ...seeded, records: { ...seeded.records, [botId]: { ...seeded.records[botId], bucket: 'review' as const } } }
+    const workingStore = markCardWorking(quickStore, quickBase, 7_100)
+    const q1 = reconcileSessions(workingStore, [quickBase], { now: 7_200, seedExistingDoneOnFirstRun: true })
+    assert.equal(q1.store.records[botId].bucket, 'working')
+    const q2 = reconcileSessions(q1.store, [quickBase], { now: 7_100 + 30_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(q2.store.records[botId].bucket, 'done')
   })
 })

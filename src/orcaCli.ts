@@ -14,6 +14,7 @@ import {
   type LiveSession,
   type RawAgentState
 } from './protocol'
+import { statusDesktopWindowAvailability } from './osaCli'
 import { getSharedCliLimiter, type CliLimiter } from './cliLimiter'
 
 export interface FocusNativeChatOptions {
@@ -48,6 +49,17 @@ export interface HostDiscoveryOptions {
   signal?: AbortSignal
 }
 
+export interface BotChatFocusResult {
+  ok: boolean
+  focused?: boolean
+  /** True when the host already had this Bot chat active, so focusing changed nothing visible. */
+  alreadyActive?: boolean
+  /** True when a paired/headless environment cannot show the chat in a window on this machine. */
+  headless?: boolean
+  title?: string
+  error?: string
+}
+
 /** Runs one `orca ... --json` call; injectable so tests can assert argument routing without spawning the CLI. */
 export type RunOrcaJson = (
   args: string[],
@@ -64,7 +76,7 @@ export interface OrcaCliAdapter {
   /** Live sessions on one paired server; resolves with `ok: false` instead of throwing. */
   listRemoteSessions(host: BoardHost, options: ReadOptions): Promise<HostRead>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
-  focusBotChat(botName: string, sessionId: string, env?: string): Promise<{ ok: boolean; error?: string }>
+  focusBotChat(botName: string, sessionId: string, env?: string): Promise<BotChatFocusResult>
   focusNativeChatTab(
     title: string,
     options?: FocusNativeChatOptions
@@ -400,6 +412,8 @@ type RawPsAgent = {
 }
 
 type RawPsWorktree = {
+  worktreeId?: string | null
+  isActive?: boolean | null
   repo?: string | null
   bot?: string | null
   displayName?: string | null
@@ -617,18 +631,25 @@ export function applyWorktreeHierarchy(
   const psBySessionId = new Map<string, RawPsAgent>()
   const botByPane = new Map<string, string>()
   const botBySessionId = new Map<string, string>()
+  const activeWorktreeIds = new Set<string>()
+  const worktreeIdByPane = new Map<string, string>()
+  const worktreeIdBySession = new Map<string, string>()
 
   for (const w of worktrees) {
+    const worktreeId = (w.worktreeId || '').trim()
+    if (worktreeId && w.isActive === true) activeWorktreeIds.add(worktreeId)
     const worktreeBot = (w.bot || '').trim() || (w.repo === 'Bots' ? (w.displayName || '').trim() : '')
     for (const a of w.agents ?? []) {
       if (a.paneKey) {
         psByPane.set(a.paneKey, a)
         if (worktreeBot) botByPane.set(a.paneKey, worktreeBot)
+        if (worktreeId) worktreeIdByPane.set(a.paneKey, worktreeId)
       }
       const aid = bareSessionId(a.orcaSessionId)
       if (aid) {
         psBySessionId.set(aid, a)
         if (worktreeBot) botBySessionId.set(aid, worktreeBot)
+        if (worktreeId) worktreeIdBySession.set(aid, worktreeId)
       }
     }
   }
@@ -1156,6 +1177,9 @@ export function applyWorktreeHierarchy(
     const outReply = lastOutReplyById.get(sid)
     const inDeleg = lastInDelegById.get(sid)
     const launchTarget = launchTargetById.get(sid)
+    const sessionWorktreeId =
+      (s.worktreeId || '').trim() || worktreeIdByPane.get(paneKey) || worktreeIdBySession.get(sid) || ''
+    const workspaceActive = Boolean(sessionWorktreeId && activeWorktreeIds.has(sessionWorktreeId))
 
     const promptSender = parsed ? resolvePromptSender(parsed) : undefined
     const promptRequester = parsed && DELEGATION_REQUEST_TYPES.has(parsed.mailType) ? promptSender : undefined
@@ -1195,6 +1219,7 @@ export function applyWorktreeHierarchy(
         ? { isAgentLaunchedDelegation: true, delegatedLaunchTargetSessionId: launchTarget.id }
         : {}),
       ...(botName ? { botName } : {}),
+      ...(workspaceActive ? { workspaceActive: true } : {}),
       ...(activityTitle ? { activityTitle } : {}),
       ...(prompt ? { prompt } : {}),
       ...(stateStartedAt ? { stateStartedAt } : {}),
@@ -1766,7 +1791,7 @@ export function createOrcaCliAdapter(
     botName: string,
     sessionId: string,
     env: string = LOCAL_HOST
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<BotChatFocusResult> {
     const bot = botName.trim()
     const bareId = bareSessionId(sessionId)
     if (!bot || !bareId) return { ok: false, error: '缺少 bot 名称或会话编号' }
@@ -1776,15 +1801,51 @@ export function createOrcaCliAdapter(
       10_000,
       tmpdir()
     )
+    const result = res.result && typeof res.result === 'object' ? (res.result as Record<string, unknown>) : null
+    const title = result && typeof result.title === 'string' ? result.title.trim() : ''
+    const focusedField =
+      result && typeof result.focused === 'boolean' ? result.focused : undefined
+    const explicitActive = Boolean(
+      result && (result.alreadyActive === true || result.active === true || result.changed === false)
+    )
     if (!res.ok) {
-      return { ok: false, error: res.error || '打开 bot 对话失败' }
+      return { ok: false, ...(title ? { title } : {}), error: res.error || '打开 bot 对话失败' }
     }
-    const focused = res.result && typeof res.result === 'object' && 'focused' in res.result ? res.result.focused : undefined
-    // Paired servers run headless (`orca status`: app.running false): the chat opens there, but no window takes focus.
-    if (focused === false && !args.length) {
-      return { ok: false, error: 'bot 对话已打开但未获得焦点' }
+    if (args.length > 0) {
+      // Paired servers can be headless (`orca status`: app.running false): the chat opens there,
+      // but no window on this machine can show it. Verify before reporting success.
+      let desktopAvailable: boolean | null = null
+      try {
+        const status = await run(['status', '--json', ...args], 10_000, tmpdir())
+        if (status.ok) desktopAvailable = statusDesktopWindowAvailability(status.result)
+      } catch {
+        // Fall back to the focus result when the read-only status check fails.
+      }
+      if (desktopAvailable === false || focusedField === false) {
+        return {
+          ok: false,
+          focused: focusedField === true,
+          headless: true,
+          ...(title ? { title } : {}),
+          error: '远端环境无本机窗口（headless）'
+        }
+      }
+      return {
+        ok: true,
+        focused: focusedField === true,
+        ...(title ? { title } : {}),
+        ...(explicitActive ? { alreadyActive: true } : {})
+      }
     }
-    return { ok: true }
+    if (focusedField === false) {
+      return { ok: false, focused: false, ...(title ? { title } : {}), error: 'bot 对话已打开但未获得焦点' }
+    }
+    return {
+      ok: true,
+      focused: focusedField ?? true,
+      ...(title ? { title } : {}),
+      ...(explicitActive ? { alreadyActive: true } : {})
+    }
   }
 
   return {

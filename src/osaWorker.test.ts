@@ -3,7 +3,7 @@ import type { BoardHost, LiveSession } from './protocol'
 import { LOCAL_HOST_INFO, type HostDiscovery, type HostRead, type OrcaCliAdapter } from './orcaCli'
 import { OsaCli, type OsaRunJson, type OsaRunText } from './osaCli'
 import { BotNeedsYouClient, botItemCardId, type BotNeedsYouRunner } from './botNeedsYou'
-import { buildRunRows, runMessageCardId, runTaskCardId } from './osaState'
+import { buildRunRows, runMessageCardId, runNoRouterCardId, runRowMatches, runTaskCardId } from './osaState'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -491,13 +491,212 @@ test('Run/ticket cards integrate with three-state review, detail, actions, scan 
   const doctor = await worker.request('runs.doctor', { force: true })
   assert.equal(doctor.cliVersion, '1.4.312')
   assert.equal(doctor.runtimeVersion, '1.4.312')
-  assert.equal(doctor.manifest.version, '0.2.4')
+  assert.equal(doctor.manifest.version, '0.2.5')
   assert.equal(doctor.manifest.compatible, true)
   assert.equal(doctor.contractOk, true)
   assert.equal(doctor.storage.schemaVersion, 1)
   assert.equal(doctor.storage.readOnly, false)
 
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('no-router run row stays consistent across board counts, Run list, scan, status bar and confirm', async () => {
+  const recent = new Date(Date.now() - 60_000).toISOString()
+  const hosts: Record<string, FakeHostRuns> = {
+    local: {
+      runs: [
+        {
+          id: 'run_no_router',
+          name: '无主 Run',
+          objective: '没有 Router 的活跃 Run',
+          coordinator_handle: null,
+          project: 'project_1',
+          updated_at: recent
+        }
+      ],
+      tasks: {
+        run_no_router: [
+          {
+            id: 'task_open',
+            run_id: 'run_no_router',
+            task_title: '未完成任务',
+            status: 'dispatched',
+            spec: '等待执行',
+            deps: '[]',
+            result: '{}',
+            updated_at: recent
+          },
+          {
+            id: 'task_blocked',
+            run_id: 'run_no_router',
+            task_title: '阻塞任务',
+            status: 'blocked',
+            spec: '需要决定',
+            deps: '[]',
+            result: '{"body":"问题：是否继续？"}',
+            updated_at: recent
+          }
+        ]
+      },
+      workers: { run_no_router: [] },
+      messages: [
+        {
+          id: 'msg_open',
+          run_id: 'run_no_router',
+          from_handle: 'structworker_none',
+          to_handle: 'run:run_no_router',
+          type: 'question',
+          subject: '待回复问题',
+          body: '是否继续执行？',
+          payload: JSON.stringify({ taskId: 'task_open', dispatchId: 'ctx_open' }),
+          read: 0,
+          delivered_at: recent,
+          created_at: recent
+        }
+      ],
+      worktrees: [{ id: 'wt-1', displayName: '前端改版', path: '/repo', projectId: 'project_1' }],
+      projects: [{ id: 'project_1', displayName: 'Acme' }]
+    }
+  }
+  const cli = makeMockCli({ sessions: [], discovery: { hosts: [LOCAL_HOST_INFO], warnings: [] } })
+  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const host = mockHost()
+  const worker = await mountWorker(workerModule, { host })
+
+  const noRouterId = runNoRouterCardId('local', 'run_no_router')
+  const blockedId = runTaskCardId('local', 'run_no_router', 'task_blocked')
+  const messageId = runMessageCardId('local', 'run_no_router', 'msg_open')
+
+  const snap = await worker.request('board.get', { refresh: true })
+  const noRouterCard = snap.cards.find((card) => card.id === noRouterId)
+  assert.ok(noRouterCard)
+  assert.equal(noRouterCard.bucket, 'review')
+  assert.equal(noRouterCard.ticketStatus, 'no-router')
+  assert.equal(noRouterCard.source, 'run')
+  assert.equal(snap.counts.review, 3, 'blocked + message + run no-router')
+  assert.equal(snap.runSummary?.todo, 3)
+  assert.equal(snap.runSummary?.noRouterRuns, 1)
+  assert.equal(snap.runSummary?.urgent, 1)
+  const statusCalls = host.callsOf('statusBar.update')
+  const lastStatus = statusCalls[statusCalls.length - 1]
+  assert.ok(JSON.stringify(lastStatus).includes('待办 3'))
+  assert.ok(JSON.stringify(lastStatus).includes('紧急 1'))
+
+  const listed = await worker.request('runs.list', {})
+  const rows = buildRunRows(listed, Date.now())
+  const noRouterRow = rows.find((row) => row.id === noRouterId)
+  assert.ok(noRouterRow, 'Run / 工单 list must expose the run-level no-router row')
+  assert.equal(noRouterRow.kind, 'run')
+  assert.equal(noRouterRow.section, 'attention')
+  assert.equal(noRouterRow.canReassess, false)
+  assert.match(noRouterRow.summary, /Run 没有绑定 Router/)
+  assert.equal(runRowMatches(noRouterRow, { status: 'no-router' }), true)
+  assert.equal(runRowMatches(noRouterRow, { status: 'attention' }), true)
+  const attentionRows = rows.filter((row) => row.section === 'attention')
+  assert.equal(attentionRows.length, 3, 'each counted Run review card has a visible row')
+
+  const detail = await worker.request('runs.detail', { host: 'local', runId: 'run_no_router' })
+  assert.equal(detail.runId, 'run_no_router')
+  assert.equal(detail.taskId, undefined)
+  assert.equal(detail.spec, '没有 Router 的活跃 Run')
+
+  const scan = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan.summary.noRouter, 1)
+  assert.equal(scan.summary.blocked, 1)
+  assert.equal(scan.summary.unanswered, 1)
+  assert.equal(scan.summary.items.some((item) => item.kind === 'no-router' && item.key === noRouterId), true)
+
+  const confirmed = await worker.request('card.complete', { id: noRouterId })
+  assert.equal(confirmed.ok, true)
+  assert.equal(confirmed.snapshot?.cards.find((card) => card.id === noRouterId)?.bucket, 'done')
+  assert.equal(confirmed.snapshot?.counts.review, 2)
+  const afterConfirm = await worker.request('runs.list', {})
+  assert.equal(afterConfirm.confirmedIds?.includes(noRouterId), true)
+  const rowsAfterConfirm = buildRunRows(afterConfirm, Date.now())
+  assert.equal(rowsAfterConfirm.find((row) => row.id === noRouterId)?.section, 'history')
+  assert.equal(
+    rowsAfterConfirm.some((row) => row.id === noRouterId && runRowMatches(row, { includeHistory: false })),
+    false
+  )
+  assert.equal(rowsAfterConfirm.some((row) => row.id === blockedId && row.section === 'attention'), true)
+  assert.equal(rowsAfterConfirm.some((row) => row.id === messageId && row.section === 'attention'), true)
+  await worker.deactivate()
+})
+
+test('stale no-router run moves to history, is excluded from scan and is removed by clean', async () => {
+  const old = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString()
+  const hosts: Record<string, FakeHostRuns> = {
+    local: {
+      runs: [
+        {
+          id: 'run_stale_no_router',
+          name: '陈旧无主 Run',
+          objective: '陈旧 Run',
+          coordinator_handle: null,
+          project: 'project_1',
+          updated_at: old
+        }
+      ],
+      tasks: {
+        run_stale_no_router: [
+          {
+            id: 'task_stale',
+            run_id: 'run_stale_no_router',
+            task_title: '陈旧任务',
+            status: 'dispatched',
+            spec: '旧任务',
+            deps: '[]',
+            result: '{}',
+            updated_at: old
+          }
+        ]
+      },
+      workers: { run_stale_no_router: [] },
+      messages: [
+        {
+          id: 'msg_stale',
+          run_id: 'run_stale_no_router',
+          from_handle: 'structworker_old',
+          to_handle: 'run:run_stale_no_router',
+          type: 'question',
+          subject: '旧问题',
+          body: '还有效吗？',
+          payload: '{}',
+          read: 0,
+          delivered_at: old,
+          created_at: old
+        }
+      ],
+      worktrees: [{ id: 'wt-1', displayName: '前端改版', path: '/repo', projectId: 'project_1' }],
+      projects: [{ id: 'project_1', displayName: 'Acme' }]
+    }
+  }
+  const cli = makeMockCli({ sessions: [], discovery: { hosts: [LOCAL_HOST_INFO], warnings: [] } })
+  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+
+  const noRouterId = runNoRouterCardId('local', 'run_stale_no_router')
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.cards.some((card) => card.id === noRouterId), false)
+  const listed = await worker.request('runs.list', { force: true, includeHistory: true })
+  const row = buildRunRows(listed, Date.now()).find((candidate) => candidate.id === noRouterId)
+  assert.ok(row)
+  assert.equal(row.section, 'history')
+  assert.equal(runRowMatches(row, { includeHistory: false }), false)
+  const scan = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan.summary.noRouter, 0)
+
+  const cleaned = await worker.request('runs.clean', {})
+  assert.equal(cleaned.ok, true)
+  assert.ok((cleaned.cleaned || 0) >= 1)
+  const afterClean = await worker.request('runs.list', { includeHistory: true })
+  assert.equal(afterClean.dismissedIds?.includes(noRouterId), true)
+  assert.equal(buildRunRows(afterClean, Date.now()).some((candidate) => candidate.id === noRouterId), false)
   await worker.deactivate()
 })
 

@@ -28,6 +28,7 @@ import {
   reconcileRunCards,
   reopenRunCard,
   runMessageCardId,
+  runNoRouterCardId,
   runRowMatches,
   runTaskCardId,
   summarizeScanItems
@@ -1088,5 +1089,103 @@ describe('Run board queries, grouping and cache helpers', () => {
     const dismissedRows = buildRunRows({ ...snapshot, dismissedIds: [doneId] }, NOW)
     assert.equal(dismissedRows.some((row) => row.id === doneId), false)
     assert.equal(dismissedRows.some((row) => row.taskId === 't_blocked'), true)
+  })
+
+  test('run-level no-router row is visible, filtered, confirmed, cleaned and archived when stale', () => {
+    const noRouterRun = run({
+      runId: 'run_no_router',
+      name: '无主 Run',
+      objective: '验证没有 Router 的 Run',
+      handle: '',
+      canReassess: false,
+      tasks: [
+        task({
+          id: 't_unfinished',
+          runId: 'run_no_router',
+          title: '未完成任务',
+          status: 'dispatched',
+          updatedAt: new Date(NOW - 60_000).toISOString()
+        })
+      ],
+      workers: [],
+      messages: [
+        message({
+          id: 'msg_orphan',
+          to: 'run:run_no_router',
+          taskId: 't_unfinished',
+          body: '是否继续？',
+          createdAt: new Date(NOW - 60_000).toISOString()
+        })
+      ],
+      updatedAt: new Date(NOW - 60_000).toISOString()
+    })
+    const snapshot: RunBoardSnapshot = {
+      ...emptyRunBoardSnapshot(NOW),
+      runs: [noRouterRun],
+      workspaces,
+      projects
+    }
+    const rowId = runNoRouterCardId('local', 'run_no_router')
+    const rows = buildRunRows(snapshot, NOW)
+    const noRouterRow = rows.find((row) => row.id === rowId)!
+    assert.ok(noRouterRow)
+    assert.equal(noRouterRow.kind, 'run')
+    assert.equal(noRouterRow.title, '无主 Run')
+    assert.equal(noRouterRow.ticketStatus, 'no-router')
+    assert.equal(noRouterRow.status, 'no-router')
+    assert.equal(noRouterRow.section, 'attention')
+    assert.equal(noRouterRow.canReassess, false)
+    assert.match(noRouterRow.summary, /Run 没有绑定 Router/)
+    assert.equal(noRouterRow.title, noRouterRow.runName)
+    assert.equal(runRowMatches(noRouterRow, { status: 'no-router' }), true)
+    assert.equal(runRowMatches(noRouterRow, { status: 'attention' }), true)
+    assert.equal(runRowMatches(noRouterRow, { status: 'urgent' }), false)
+    assert.equal(
+      buildRunRows(
+        {
+          ...snapshot,
+          runs: [{ ...noRouterRun, handle: 'orca_session_id:router_1', canReassess: true }]
+        },
+        NOW
+      ).some((row) => row.kind === 'run'),
+      false,
+      'a Run with a Router must not show a no-router row'
+    )
+
+    const { descriptors, stats } = buildRunDescriptors(snapshot.runs, workspaces, projects, NOW)
+    const noRouterDescriptor = descriptors.find((descriptor) => descriptor.id === rowId)!
+    assert.equal(noRouterDescriptor.desiredBucket, 'review')
+    assert.equal(stats.noRouterRuns, 1)
+    const scan = buildScanItems(snapshot, NOW, {})
+    assert.equal(scan.some((item) => item.kind === 'no-router' && item.key === rowId), true)
+
+    const confirmedRows = buildRunRows({ ...snapshot, confirmedIds: [rowId] }, NOW)
+    const confirmedRow = confirmedRows.find((row) => row.id === rowId)!
+    assert.equal(confirmedRow.section, 'history')
+    assert.equal(confirmedRow.confirmed, true)
+    assert.equal(runRowMatches(confirmedRow, { includeHistory: false }), false)
+    assert.equal(runRowMatches(confirmedRow, { includeHistory: true }), true)
+
+    assert.equal(buildRunRows({ ...snapshot, dismissedIds: [rowId] }, NOW).some((row) => row.id === rowId), false)
+
+    // Active no-router work is not cleanable; stale no-router history is.
+    const activeClean = cleanRunCards(emptyRunStore(), descriptors, { now: NOW })
+    assert.equal(activeClean.cleanedIds.includes(rowId), false)
+    const staleRun = {
+      ...noRouterRun,
+      updatedAt: new Date(NOW - 5 * 24 * 60 * 60 * 1000).toISOString(),
+      tasks: noRouterRun.tasks.map((item) => ({
+        ...item,
+        updatedAt: new Date(NOW - 5 * 24 * 60 * 60 * 1000).toISOString()
+      }))
+    }
+    const staleSnapshot = { ...snapshot, runs: [staleRun] }
+    const staleRow = buildRunRows(staleSnapshot, NOW).find((row) => row.id === rowId)!
+    assert.equal(staleRow.section, 'history')
+    assert.equal(buildScanItems(staleSnapshot, NOW, {}).some((item) => item.key === rowId), false)
+    const staleDescriptors = buildRunDescriptors(staleSnapshot.runs, workspaces, projects, NOW).descriptors
+    const staleClean = cleanRunCards(emptyRunStore(), staleDescriptors, { now: NOW })
+    assert.equal(staleClean.cleanedIds.includes(rowId), true)
+    assert.ok(staleClean.store.records[rowId]?.dismissedAt)
   })
 })

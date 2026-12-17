@@ -8,7 +8,7 @@ import type {
   ScanResult
 } from './osaProtocol'
 import { emptyRunBoardSnapshot } from './osaProtocol'
-import { buildRunRows, runMessageCardId, runTaskCardId } from './osaState'
+import { buildRunRows, runMessageCardId, runNoRouterCardId, runTaskCardId } from './osaState'
 import { cachePreview } from './osaCache'
 import * as panelModule from './panel'
 
@@ -188,6 +188,152 @@ test('filters cards by workspace selection and shows Completed only when enabled
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
+})
+
+test('no-router run renders a visible Run row, keeps top badges consistent, and opens detail without taskId', async () => {
+  const recentIso = new Date().toISOString()
+  const baseRun = sampleRunSnapshot().runs[0]
+  const noRouterRun: RunView = {
+    ...baseRun,
+    runId: 'run_no_router',
+    name: '无主 Run',
+    objective: '没有 Router 的活跃 Run',
+    handle: '',
+    canReassess: false,
+    workers: [],
+    tasks: [
+      {
+        ...baseRun.tasks[0],
+        id: 't_open',
+        runId: 'run_no_router',
+        title: '未完成任务',
+        status: 'dispatched',
+        spec: '等待执行',
+        result: '',
+        updatedAt: recentIso,
+        dispatchId: 'ctx_open'
+      }
+    ],
+    messages: [
+      {
+        ...baseRun.messages[0],
+        id: 'msg_open',
+        to: 'run:run_no_router',
+        taskId: 't_open',
+        dispatchId: 'ctx_open',
+        subject: '待回复问题',
+        body: '是否继续执行？',
+        unread: true,
+        replied: false,
+        createdAt: recentIso
+      }
+    ],
+    updatedAt: recentIso
+  }
+  const runSnap: RunBoardSnapshot = {
+    ...sampleRunSnapshot(),
+    runs: [noRouterRun]
+  }
+
+  const noRouterId = runNoRouterCardId('local', 'run_no_router')
+  const {
+    taskId: _taskId,
+    dispatchId: _dispatchId,
+    blockedQuestion: _blockedQuestion,
+    ...baseCard
+  } = runCard()
+  const noRouterCard: ReviewCard = {
+    ...baseCard,
+    id: noRouterId,
+    kind: 'run',
+    source: 'run',
+    rawState: 'blocked',
+    bucket: 'review',
+    needsDecision: false,
+    title: '无主 Run',
+    replyPreview: 'Run 没有绑定 Router · 仍有未完成任务',
+    runId: 'run_no_router',
+    runName: '无主 Run',
+    ticketStatus: 'no-router',
+    taskStatus: 'no-router',
+    canReassess: false
+  }
+  const snap = sampleSnapshot(false)
+  snap.cards = [noRouterCard]
+  snap.counts = { review: 1, working: 0, done: 0 }
+  snap.runSummary = {
+    totalRuns: 1,
+    activeTasks: 1,
+    completedTasks: 0,
+    blockedTasks: 0,
+    failedTasks: 0,
+    overduePendingTasks: 0,
+    unansweredMessages: 1,
+    noRouterRuns: 1,
+    urgent: 0,
+    todo: 1,
+    truncated: false,
+    omittedRuns: 0,
+    omittedTasks: 0,
+    omittedMessages: 0,
+    omittedWorkspaces: 0,
+    warnings: []
+  }
+
+  const detailInputs: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => runSnap,
+      'runs.doctor': () => sampleDoctorReport(),
+      'runs.detail': (input: unknown) => {
+        detailInputs.push(input)
+        const detail = sampleDetail({
+          runId: 'run_no_router',
+          workers: [],
+          spec: '没有 Router 的活跃 Run',
+          result: '',
+          messages: noRouterRun.messages,
+          text: '无路由器 Run 详情内容'
+        })
+        delete detail.taskId
+        delete detail.dispatchId
+        delete detail.task
+        return detail
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ role: 'button', text: /待审 1/ }))
+  assert.ok(panel.find({ role: 'button', text: /Run 待处理 1/ }))
+  assert.ok(panel.find({ text: /0 条 · Run \/ 工单另 1 项/ }))
+  assert.ok(panel.find({ text: /Run \/ 工单区域有 1 项待处理/ }))
+  assert.equal(panel.find({ role: 'button', text: /紧急/ }), null)
+
+  await openRunSection(panel)
+  assert.ok(panel.find({ text: /无主 Run/ }))
+  assert.ok(panel.find({ text: /Run 没有绑定 Router/ }))
+  assert.ok(panel.findAll({ text: '无 Router' }).length >= 1)
+
+  const detailButtons = panel.findAll({ role: 'button', text: '详情' })
+  assert.ok(detailButtons.length >= 1)
+  const detailButton = detailButtons[detailButtons.length - 1]
+  await panel.press(detailButton)
+  await waitUntil(() => Boolean(panel!.find({ text: /无路由器 Run 详情内容/ })))
+  assert.equal((detailInputs[0] as { taskId?: string } | undefined)?.taskId, undefined)
+  assert.equal((detailInputs[0] as { messageId?: string } | undefined)?.messageId, undefined)
+
+  await panel.select({ label: 'Run 筛选状态' }, 'no-router')
+  assert.ok(panel.find({ text: /Run 没有绑定 Router/ }))
+  await panel.select({ label: 'Run 筛选状态' }, 'urgent')
+  assert.equal(panel.find({ text: /Run 没有绑定 Router/ }), null)
+  assert.ok(panel.find({ text: /当前范围没有匹配的 Run \/ 工单/ }))
+  assert.ok(panel.find({ role: 'button', text: /待审 1/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
 })
 
 test('top badges act as clickable views and auto-expand Run/工单 with urgent or pending filters', async () => {
@@ -1876,7 +2022,7 @@ test('renders Bot Needs you items prominently, expands details, filters by host 
       'runs.doctor': () => sampleDoctorReport(),
       'card.open': (input: unknown) => {
         openedId = (input as { id: string }).id
-        return { ok: true, message: '已打开 Bot 对话' }
+        return { ok: true, message: '已打开 mac-work 的对话「Home」；请在对话中回复确认' }
       }
     }
   })
@@ -1912,6 +2058,93 @@ test('renders Bot Needs you items prominently, expands details, filters by host 
   // 去处理 opens the matching Bot chat via card.open.
   await panel.press({ role: 'button', text: '去处理' })
   assert.equal(openedId, 'botitem::local::mac-work::50')
+  assert.ok(panel.find({ text: /已打开 mac-work 的对话「Home」；请在对话中回复确认/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('Bot Needs you 去处理 shows per-card busy state and inline success/located/headless/failure feedback', async () => {
+  const snap = sampleSnapshot(false)
+  const local = botCard()
+  const remote = botCard({
+    id: 'botitem::cndev::cndev-work::8',
+    env: 'cndev',
+    hostName: 'cndev',
+    botName: 'cndev-work',
+    itemNumber: 8,
+    title: '远端 Bot 待确认',
+    questionText: '远端是否继续构建？',
+    questionGist: '继续构建？',
+    itemChatId: 'chat-remote-8',
+    itemChatKind: 'task',
+    itemChatTitle: '远端构建对话'
+  })
+  snap.cards = [local, remote]
+  snap.counts = { review: 2, working: 0, done: 0 }
+  snap.botNeedsYou = { count: 2, bots: 2, warnings: [] }
+  let resolveFirst!: (value: ActionResult) => void
+  const first = new Promise<ActionResult>((resolve) => {
+    resolveFirst = resolve
+  })
+  let localCalls = 0
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => emptyRunBoardSnapshot(1796400100000),
+      'runs.doctor': () => sampleDoctorReport(),
+      'card.open': (input: unknown): ActionResult | Promise<ActionResult> => {
+        const id = (input as { id: string }).id
+        if (id === local.id) {
+          localCalls += 1
+          if (localCalls === 1) return first
+          if (localCalls === 2) {
+            return { ok: true, message: '已定位到 mac-work 的对话「Home」；请在对话中回复确认' }
+          }
+          return { ok: false, message: '该事项已处理或不存在，刷新看板' }
+        }
+        return {
+          ok: false,
+          message: '远端环境无本机窗口（headless），无法在本机打开该对话；请在对应 Bot 对话中回复处理'
+        }
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  const openButtons = panel.findAll({ role: 'button', text: '去处理' })
+  assert.equal(openButtons.length, 2)
+
+  // While the request is in flight the button is disabled and labelled 打开中….
+  const inFlight = panel.press(openButtons[0])
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /打开中…/ })))
+  const busyButton = panel.find({ role: 'button', text: /打开中…/ })
+  assert.equal(busyButton?.props.disabled, true)
+  resolveFirst({ ok: true, message: '已打开 mac-work 的对话「Home」；请在对话中回复确认' })
+  await inFlight
+  assert.ok(panel.find({ text: /已打开 mac-work 的对话「Home」；请在对话中回复确认/ }))
+  assert.equal(panel.find({ role: 'button', text: /打开中…/ }), null)
+
+  // The inline feedback does not break expanding 详情.
+  await panel.press(panel.findAll({ role: 'button', text: '详情' })[0])
+  assert.ok(panel.find({ text: /完整问题：/ }))
+  assert.ok(panel.find({ text: /是否现在合并 PR #2？/ }))
+
+  // Already-active local chat → located message replaces the previous feedback.
+  await panel.press(panel.findAll({ role: 'button', text: '去处理' })[0])
+  assert.ok(panel.find({ text: /已定位到 mac-work 的对话「Home」；请在对话中回复确认/ }))
+  assert.equal(panel.find({ text: /已打开 mac-work 的对话「Home」/ }), null)
+
+  // Remote headless environment → honest warning inline on that card while the other card keeps its feedback.
+  await panel.press(panel.findAll({ role: 'button', text: '去处理' })[1])
+  assert.ok(panel.find({ text: /远端环境无本机窗口（headless），无法在本机打开该对话/ }))
+  assert.ok(panel.find({ text: /已定位到 mac-work 的对话「Home」；请在对话中回复确认/ }))
+
+  // Handled/missing item error → danger text inline, replacing stale local feedback.
+  await panel.press(panel.findAll({ role: 'button', text: '去处理' })[0])
+  assert.ok(panel.find({ text: /该事项已处理或不存在，刷新看板/ }))
+  assert.equal(panel.find({ text: /已定位到 mac-work 的对话「Home」/ }), null)
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])

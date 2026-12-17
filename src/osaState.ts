@@ -996,6 +996,8 @@ export function buildRunRows(
   const rows: RunRow[] = []
   for (const run of snapshot.runs) {
     const runHasLiveWorker = run.workers.some((candidate) => candidate.liveness === 'live')
+    let runHasUnfinished = false
+    let actionableMessages = 0
     for (const task of run.tasks) {
       const rowId = runTaskCardId(run.host, run.runId, task.id)
       if (dismissedIds.has(rowId)) continue
@@ -1035,6 +1037,7 @@ export function buildRunRows(
           ticketStatus === 'cancelled' ||
           lost ||
           (!activeTask && isStale(normalizedTask.updatedAt || run.updatedAt)))
+      if (!terminal && !historical) runHasUnfinished = true
       const actionable = baseActionable && !historical
       const section: RunRow['section'] = confirmed
         ? 'history'
@@ -1098,6 +1101,7 @@ export function buildRunRows(
       if (dismissedIds.has(rowId)) continue
       const confirmed = confirmedIds.has(rowId)
       const evaluation = evaluateMessage(message, { run })
+      if (evaluation.actionable) actionableMessages += 1
       const task =
         run.tasks.find((candidate) => message.taskId && candidate.id === message.taskId) ||
         run.tasks.find((candidate) => message.dispatchId && candidate.dispatchId === message.dispatchId)
@@ -1143,6 +1147,56 @@ export function buildRunRows(
         messages: [message]
       })
     }
+
+    const noRouter =
+      !(run.canReassess ?? Boolean(run.handle)) &&
+      (runHasUnfinished || actionableMessages > 0 || runHasLiveWorker)
+    if (!noRouter) continue
+    const rowId = runNoRouterCardId(run.host, run.runId)
+    if (dismissedIds.has(rowId)) continue
+    const confirmed = confirmedIds.has(rowId)
+    const historical = !runHasLiveWorker && isStale(run.updatedAt)
+    const loc = locateRunContext(run, snapshot.workspaces, snapshot.projects)
+    const reasonParts = [
+      runHasUnfinished ? '仍有未完成任务' : '',
+      actionableMessages > 0 ? `${actionableMessages} 条待回复消息` : '',
+      runHasLiveWorker ? '仍有执行中的 worker' : ''
+    ].filter(Boolean)
+    rows.push({
+      key: `${run.host}:${run.runId}:run`,
+      id: rowId,
+      host: run.host,
+      hostName: run.hostName,
+      runId: run.runId,
+      runName: run.name,
+      kind: 'run',
+      title: run.name,
+      status: 'no-router',
+      ticketStatus: 'no-router',
+      section: confirmed || historical ? 'history' : 'attention',
+      agent: loc.agent,
+      workspace: loc.workspace,
+      workspaceName: loc.workspaceName,
+      project: loc.project,
+      projectName: loc.projectName,
+      summary: `Run 没有绑定 Router${reasonParts.length ? ` · ${reasonParts.join(' · ')}` : ''}`,
+      updatedAt: run.updatedAt,
+      overdue: false,
+      dependencies: [],
+      canReassess: false,
+      unread: actionableMessages > 0,
+      ...(confirmed ? { confirmed: true } : {}),
+      spec: run.objective || '',
+      result: '',
+      run,
+      messages: run.messages.filter((message) => {
+        const type = (message.type || '').toLowerCase()
+        const runHandle = `run:${run.runId}`
+        const addressedToRun =
+          message.to === runHandle || (!!run.handle && message.to === run.handle.trim())
+        return addressedToRun && (type === 'question' || type === 'escalation')
+      })
+    })
   }
   return rows
 }
@@ -1239,10 +1293,13 @@ export function filterRunSnapshotForQuery(snapshot: RunBoardSnapshot, query: str
   if (!needle) return snapshot
   const runs: RunView[] = []
   for (const run of snapshot.runs) {
+    const noRouterTerms = !(run.canReassess ?? Boolean(run.handle))
+      ? '无 router no-router 没有绑定 router'
+      : ''
     const runMatches = [run.name, run.objective, run.projectName, run.project, run.runId]
       .join(' ')
       .toLocaleLowerCase()
-      .includes(needle)
+      .includes(needle) || noRouterTerms.includes(needle)
     const taskMatches = run.tasks.filter((task) =>
       [task.title, task.spec, task.result, task.resultTitle, task.blockedQuestion || '', task.dependencies.join(' '), task.status]
         .join(' ')
