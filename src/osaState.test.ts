@@ -630,4 +630,64 @@ describe('Run board queries, grouping and cache helpers', () => {
     assert.ok(valid.records.a)
     assert.equal(ACTIVE_TASK_STATUSES.has('dispatched'), true)
   })
+
+  test('old blocked/failed/completed runs are classified as history and excluded from counts and scan by default', () => {
+    const DAY = 24 * 60 * 60 * 1000
+    const old = new Date(NOW - 5 * DAY).toISOString()
+    const recent = new Date(NOW - 10 * 60 * 1000).toISOString()
+    const oldRun = run({
+      runId: 'run_old',
+      name: '旧 Run',
+      updatedAt: old,
+      workers: [],
+      tasks: [
+        task({ id: 't_old_blocked', runId: 'run_old', title: '旧阻塞', status: 'blocked', result: '问题：旧问题？', updatedAt: old }),
+        task({ id: 't_old_failed', runId: 'run_old', title: '旧失败', status: 'failed', result: 'boom', updatedAt: old }),
+        task({ id: 't_old_done', runId: 'run_old', title: '旧完成', status: 'completed', updatedAt: old })
+      ]
+    })
+    const recentRun = run({
+      runId: 'run_new',
+      name: '新 Run',
+      updatedAt: recent,
+      workers: [],
+      tasks: [
+        task({
+          id: 't_new_blocked',
+          runId: 'run_new',
+          title: '近期阻塞',
+          status: 'blocked',
+          result: '问题：现在处理吗？',
+          updatedAt: recent
+        })
+      ]
+    })
+    const { descriptors } = buildRunDescriptors([oldRun, recentRun], workspaces, projects, NOW)
+    const byId = new Map(descriptors.map((descriptor) => [descriptor.id, descriptor]))
+    assert.equal(byId.get(runTaskCardId('local', 'run_old', 't_old_blocked'))?.historical, true)
+    assert.equal(byId.get(runTaskCardId('local', 'run_old', 't_old_failed'))?.historical, true)
+    assert.equal(byId.get(runTaskCardId('local', 'run_old', 't_old_done'))?.historical, true)
+    assert.equal(byId.get(runTaskCardId('local', 'run_new', 't_new_blocked'))?.historical, undefined)
+
+    const snapshot: RunBoardSnapshot = {
+      ...emptyRunBoardSnapshot(NOW),
+      runs: [oldRun, recentRun],
+      workspaces,
+      projects
+    }
+    const rows = buildRunRows(snapshot, NOW)
+    const oldBlocked = rows.find((row) => row.taskId === 't_old_blocked')!
+    const oldFailed = rows.find((row) => row.taskId === 't_old_failed')!
+    const newBlocked = rows.find((row) => row.taskId === 't_new_blocked')!
+    assert.equal(oldBlocked.section, 'history')
+    assert.equal(oldFailed.section, 'history')
+    assert.equal(newBlocked.section, 'attention')
+    assert.equal(runRowMatches(oldBlocked, { includeHistory: false }), false)
+    assert.equal(runRowMatches(oldBlocked, { includeHistory: true }), true)
+
+    const items = buildScanItems(snapshot, NOW, {})
+    assert.equal(items.some((item) => item.taskId === 't_old_blocked'), false)
+    assert.equal(items.some((item) => item.taskId === 't_old_failed'), false)
+    assert.equal(items.some((item) => item.taskId === 't_new_blocked'), true)
+  })
 })

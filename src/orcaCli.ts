@@ -14,6 +14,7 @@ import {
   type LiveSession,
   type RawAgentState
 } from './protocol'
+import { getSharedCliLimiter, type CliLimiter } from './cliLimiter'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
@@ -1388,9 +1389,12 @@ function chatActivityKey(chat: RawBotChatRow): string {
   return `${chat.lastActivityAt ?? 0}|${(chat.lastAsked || '').length}|${(chat.lastSaid || '').length}`
 }
 
-export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => number } = {}): OrcaCliAdapter {
+export function createOrcaCliAdapter(
+  options: { run?: RunOrcaJson; now?: () => number; limiter?: CliLimiter } = {}
+): OrcaCliAdapter {
   const rawRun = options.run ?? runOrcaJson
   const now = options.now ?? Date.now
+  const limiter = options.limiter ?? getSharedCliLimiter()
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
   // A Bot chat without an open tab reports no state through `agent list`; the probed state is kept per activity so
   // only chats whose activity changed cost one `agent read --limit 1` (keyed `<env>::<sessionId>` like board ids).
@@ -1401,7 +1405,7 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
   /** Never lets an injected/CLI runner rejection escape: every read path degrades to `ok: false`. */
   const run: RunOrcaJson = (args, timeoutMs, cwd, signal) =>
     Promise.resolve()
-      .then(() => rawRun(args, timeoutMs, cwd, signal))
+      .then(() => limiter.run(() => rawRun(args, timeoutMs, cwd, signal)))
       .catch((err: unknown) => ({
         ok: false,
         error: err instanceof Error && err.message ? err.message : String(err || 'Orca 命令执行失败')
@@ -1628,7 +1632,7 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
         undefined,
         budget
       ),
-      runBounded(['orchestration', 'run-list', '--full', '--json', ...args], timeout, undefined, budget),
+      runBounded(['orchestration', 'run-list', '--limit', '50', '--full', '--json', ...args], timeout, undefined, budget),
       includeBots
         ? runBounded(['bot', 'list', '--json', ...args], timeout, undefined, budget)
         : Promise.resolve({ ok: true, result: null })

@@ -12,6 +12,19 @@ afterEach(() => {
   workerModule.__setRefreshTimingForTests(null)
 })
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitForCondition(check: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (check()) return
+    await sleep(5)
+  }
+  throw new Error('timed out waiting for condition')
+}
+
 function makeSession(id: string, overrides: Partial<LiveSession> = {}): LiveSession {
   const scopeMatch = id.match(/^([^:]+)::(.+)$/)
   const env = overrides.env ?? scopeMatch?.[1] ?? 'local'
@@ -445,7 +458,7 @@ test('Run/ticket cards integrate with three-state review, detail, actions, scan 
   const doctor = await worker.request('runs.doctor', { force: true })
   assert.equal(doctor.cliVersion, '1.4.312')
   assert.equal(doctor.runtimeVersion, '1.4.312')
-  assert.equal(doctor.manifest.version, '0.2.0')
+  assert.equal(doctor.manifest.version, '0.2.1')
   assert.equal(doctor.manifest.compatible, true)
   assert.equal(doctor.contractOk, true)
   assert.equal(doctor.storage.schemaVersion, 1)
@@ -671,5 +684,152 @@ test('bot chat open failure returns a clear message without clearing the item', 
   assert.match(opened.message || '', /chat closed/)
   const after = await worker.request('board.get', {})
   assert.equal(after.cards.some((item) => item.id === card.id), true)
+  await worker.deactivate()
+})
+
+test('worker drops historical Run cards from main counts and scan while recent blockers stay visible', async () => {
+  const DAY = 24 * 60 * 60 * 1000
+  const oldIso = new Date(Date.now() - 5 * DAY).toISOString()
+  const recentIso = new Date().toISOString()
+  const cli = makeMockCli({
+    sessions: [makeSession('local::s1', { rawState: 'working', title: '本机会话' })],
+    discovery: { hosts: [LOCAL_HOST_INFO], warnings: [] }
+  })
+  const hosts: Record<string, FakeHostRuns> = {
+    local: {
+      runs: [
+        {
+          id: 'run_old',
+          objective: '历史阻塞 Run',
+          coordinator_handle: 'orca_session_id:router_old',
+          updated_at: oldIso
+        },
+        {
+          id: 'run_new',
+          objective: '近期阻塞 Run',
+          coordinator_handle: 'orca_session_id:router_new',
+          updated_at: recentIso
+        }
+      ],
+      tasks: {
+        run_old: [
+          {
+            id: 'task_old',
+            run_id: 'run_old',
+            task_title: '多天前的旧阻塞',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：旧问题？"}',
+            updated_at: oldIso
+          }
+        ],
+        run_new: [
+          {
+            id: 'task_new',
+            run_id: 'run_new',
+            task_title: '当前活跃阻塞',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：新问题？"}',
+            updated_at: recentIso
+          }
+        ]
+      },
+      workers: { run_old: [], run_new: [] },
+      messages: []
+    }
+  }
+  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const host = mockHost()
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.cards.some((card) => card.taskId === 'task_new'), true)
+  assert.equal(snap.cards.some((card) => card.taskId === 'task_old'), false)
+  assert.equal(snap.counts.review, 1, 'only the recent blocked task counts toward 待审')
+  assert.equal(snap.runSummary?.urgent, 1, 'only recent/active blockers count as urgent')
+  const statusCalls = host.callsOf('statusBar.update')
+  const lastStatus = statusCalls[statusCalls.length - 1]
+  assert.ok(JSON.stringify(lastStatus).includes('待办 1'), 'status bar excludes historical runs')
+  assert.ok(JSON.stringify(lastStatus).includes('紧急 1'), 'status bar urgent excludes historical runs')
+
+  const scan = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan.summary.blocked, 1)
+  assert.equal(scan.summary.items.some((item) => item.taskId === 'task_old'), false)
+  assert.equal(scan.summary.items.some((item) => item.taskId === 'task_new'), true)
+
+  const withHistory = await worker.request('runs.list', { force: true, includeHistory: true })
+  assert.equal(withHistory.runs.some((run) => run.runId === 'run_old'), true)
+  assert.equal(
+    withHistory.runs.some((run) => run.tasks.some((task) => task.id === 'task_old')),
+    true
+  )
+  await worker.deactivate()
+})
+
+test('background Run/ticket refresh rotates remote hosts instead of scanning all of them each cycle', async () => {
+  workerModule.__setRefreshTimingForTests({
+    initialRefresh: false,
+    refreshBudgetMs: 5_000,
+    auxRefreshIntervalMs: 0,
+    auxRemoteHostsPerRefresh: 1,
+    runHostTtlMs: 1,
+    eventDebounceMs: 1,
+    eventRefreshThrottleMs: 1
+  })
+  const remoteKeys = ['cndev', 'homelab', 'homelab-studio']
+  const remotes: BoardHost[] = remoteKeys.map((key) => ({
+    key,
+    name: key,
+    kind: 'remote',
+    id: `env-${key}`,
+    sshTarget: `${key}-ssh`,
+    sshConnected: true
+  }))
+  const cli = makeMockCli({
+    sessions: [makeSession('local::s1', { rawState: 'working' })],
+    discovery: { hosts: [LOCAL_HOST_INFO, ...remotes], warnings: [] }
+  })
+  const emptyHost = (): FakeHostRuns => ({ runs: [], tasks: {}, workers: {}, messages: [] })
+  const hosts: Record<string, FakeHostRuns> = {
+    local: emptyHost(),
+    cndev: emptyHost(),
+    homelab: emptyHost(),
+    'homelab-studio': emptyHost()
+  }
+  const { cli: osaCli, calls } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const event = { workspaceId: null, paneKey: 'p-1', state: 'done' as const, receivedAt: Date.now() }
+
+  const runListEnvsSince = (fromIndex: number): Set<string> => {
+    const envs = new Set<string>()
+    for (const args of calls.slice(fromIndex)) {
+      if (commandOf(args) !== 'orchestration run-list') continue
+      envs.add(argValue(args, '--environment') || 'local')
+    }
+    return envs
+  }
+
+  const firstStart = calls.length
+  await worker.emit('agent.status.changed', event)
+  await waitForCondition(() => worker.posts.filter((post) => post.event === 'runs.changed').length >= 1, 4_000)
+  const firstBatch = runListEnvsSince(firstStart)
+  assert.equal(firstBatch.has('local'), true)
+  assert.equal([...firstBatch].filter((env) => env !== 'local').length, 1, 'one remote per aux cycle')
+
+  const secondStart = calls.length
+  await worker.emit('agent.status.changed', event)
+  await waitForCondition(() => worker.posts.filter((post) => post.event === 'runs.changed').length >= 2, 4_000)
+  const secondBatch = runListEnvsSince(secondStart)
+  assert.equal([...secondBatch].filter((env) => env !== 'local').length, 1, 'one remote per aux cycle')
+  const firstRemote = [...firstBatch].find((env) => env !== 'local')!
+  const secondRemote = [...secondBatch].find((env) => env !== 'local')!
+  assert.notEqual(firstRemote, secondRemote, 'the next aux cycle rotates to a different remote host')
+
+  assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

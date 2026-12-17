@@ -9,6 +9,7 @@ import type { ReviewBucket, ReviewCard } from './protocol'
 import {
   ACTIVE_TASK_STATUSES,
   COMPLETED_TASK_STATUSES,
+  RUN_HISTORY_MAX_AGE_MS,
   blockedQuestion,
   emptyRunStats,
   isOverduePending,
@@ -282,9 +283,16 @@ export function buildRunDescriptors(
   runs: readonly RunView[],
   workspaces: readonly WorkspaceView[],
   projects: readonly RunProjectView[],
-  now: number | Date = Date.now()
+  now: number | Date = Date.now(),
+  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS
 ): DescriptorBuildResult {
   const today = localDateString(now instanceof Date ? now : new Date(now))
+  const nowMs = now instanceof Date ? now.getTime() : now
+  const historyCutoff = historyMaxAgeMs > 0 ? nowMs - historyMaxAgeMs : Number.NEGATIVE_INFINITY
+  const isStale = (updatedAt: string): boolean => {
+    const ms = timestampMs(updatedAt)
+    return ms > 0 && ms < historyCutoff
+  }
   const descriptors: RunCardDescriptor[] = []
   const stats = emptyRunStats()
   stats.totalRuns = runs.length
@@ -335,6 +343,12 @@ export function buildRunDescriptors(
 
       const actionable =
         ticketStatus === 'blocked' || ticketStatus === 'failed' || ticketStatus === 'overdue-pending'
+      const activeTask = ACTIVE_TASK_STATUSES.has(task.status) && ticketStatus !== 'overdue-pending'
+      const historical =
+        !runHasLiveWorker &&
+        (ticketStatus === 'completed' ||
+          ticketStatus === 'cancelled' ||
+          (!activeTask && isStale(normalizedTask.updatedAt || run.updatedAt)))
       const desiredBucket: ReviewBucket = actionable
         ? 'review'
         : ACTIVE_TASK_STATUSES.has(task.status)
@@ -370,7 +384,8 @@ export function buildRunDescriptors(
         result: compactPreview(task.result, 300),
         ...(worker?.terminal ? { workerTerminal: worker.terminal } : {}),
         desiredBucket,
-        ...(desiredBucket === 'done' ? { trackedOnly: true } : {})
+        ...(desiredBucket === 'done' ? { trackedOnly: true } : {}),
+        ...(historical ? { historical: true } : {})
       })
     }
 
@@ -391,6 +406,7 @@ export function buildRunDescriptors(
       const loc = locateRunContext(run, workspaces, projects, worker)
       const actionable = evaluation.actionable
       const targetTask = task || evaluation.task
+      const historical = !runHasLiveWorker && isStale(message.createdAt || run.updatedAt)
       descriptors.push({
         id: runMessageCardId(run.host, run.runId, message.id),
         host: run.host,
@@ -425,7 +441,8 @@ export function buildRunDescriptors(
         messageType: message.type,
         ...(worker?.terminal ? { workerTerminal: worker.terminal } : {}),
         desiredBucket: actionable ? 'review' : 'done',
-        ...(actionable ? {} : { trackedOnly: true })
+        ...(actionable ? {} : { trackedOnly: true }),
+        ...(historical ? { historical: true } : {})
       })
     }
 
@@ -434,6 +451,7 @@ export function buildRunDescriptors(
       (runHasUnfinished || actionableMessages > 0 || runHasLiveWorker)
     if (noRouter) stats.noRouterRuns += 1
     const loc = runLoc
+    const noRouterHistorical = !runHasLiveWorker && isStale(run.updatedAt)
     descriptors.push({
       id: runNoRouterCardId(run.host, run.runId),
       host: run.host,
@@ -459,7 +477,8 @@ export function buildRunDescriptors(
       spec: compactPreview(run.objective || '', 300),
       result: '',
       desiredBucket: noRouter ? 'review' : 'done',
-      ...(noRouter ? {} : { trackedOnly: true })
+      ...(noRouter ? {} : { trackedOnly: true }),
+      ...(noRouterHistorical ? { historical: true } : {})
     })
   }
 
@@ -528,7 +547,8 @@ function cardFromDescriptor(descriptor: RunCardDescriptor, record: RunCardRecord
     ...(descriptor.messageType ? { messageType: descriptor.messageType } : {}),
     ...(descriptor.spec ? { spec: descriptor.spec } : {}),
     ...(descriptor.result ? { result: descriptor.result } : {}),
-    ...(descriptor.workerTerminal ? { workerTerminal: descriptor.workerTerminal } : {})
+    ...(descriptor.workerTerminal ? { workerTerminal: descriptor.workerTerminal } : {}),
+    ...(descriptor.historical ? { historical: true } : {})
   }
 }
 
@@ -699,12 +719,20 @@ export function reopenRunCard(prevInput: PersistedRunStore, id: string, now: num
 export function buildScanItems(
   snapshot: RunBoardSnapshot,
   now: number | Date = Date.now(),
-  localRecords: Readonly<Record<string, RunCardRecord>> = {}
+  localRecords: Readonly<Record<string, RunCardRecord>> = {},
+  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS
 ): ScanItem[] {
-  const { descriptors } = buildRunDescriptors(snapshot.runs, snapshot.workspaces, snapshot.projects, now)
+  const { descriptors } = buildRunDescriptors(
+    snapshot.runs,
+    snapshot.workspaces,
+    snapshot.projects,
+    now,
+    historyMaxAgeMs
+  )
   const items: ScanItem[] = []
   for (const descriptor of descriptors) {
     if (descriptor.desiredBucket !== 'review') continue
+    if (descriptor.historical) continue
     const local = localRecords[descriptor.id]
     if (local?.manualConfirmed && local.fingerprint === descriptor.fingerprint) continue
     const detail = descriptor.preview.replace(/\s+/g, ' ').trim().slice(0, 180)
@@ -827,10 +855,21 @@ export interface RunRow {
   messages: MessageView[]
 }
 
-export function buildRunRows(snapshot: RunBoardSnapshot, now: number | Date = Date.now()): RunRow[] {
+export function buildRunRows(
+  snapshot: RunBoardSnapshot,
+  now: number | Date = Date.now(),
+  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS
+): RunRow[] {
   const today = localDateString(now instanceof Date ? now : new Date(now))
+  const nowMs = now instanceof Date ? now.getTime() : now
+  const historyCutoff = historyMaxAgeMs > 0 ? nowMs - historyMaxAgeMs : Number.NEGATIVE_INFINITY
+  const isStale = (updatedAt: string): boolean => {
+    const ms = timestampMs(updatedAt)
+    return ms > 0 && ms < historyCutoff
+  }
   const rows: RunRow[] = []
   for (const run of snapshot.runs) {
+    const runHasLiveWorker = run.workers.some((candidate) => candidate.liveness === 'live')
     for (const task of run.tasks) {
       const worker =
         task.worker ||
@@ -850,11 +889,19 @@ export function buildRunRows(snapshot: RunBoardSnapshot, now: number | Date = Da
       const ticketStatus = taskTicketState(normalizedTask, overdue)
       const terminal = taskHasTerminalStatus(task.status) || ticketStatus === 'cancelled'
       const actionable = ticketStatus === 'blocked' || ticketStatus === 'failed' || ticketStatus === 'overdue-pending'
-      const section: RunRow['section'] = actionable
-        ? 'attention'
-        : terminal || ticketStatus === 'completed'
-          ? 'history'
-          : 'working'
+      const activeTask = ACTIVE_TASK_STATUSES.has(task.status) && ticketStatus !== 'overdue-pending'
+      const historical =
+        !runHasLiveWorker &&
+        (ticketStatus === 'completed' ||
+          ticketStatus === 'cancelled' ||
+          (!activeTask && isStale(normalizedTask.updatedAt || run.updatedAt)))
+      const section: RunRow['section'] = historical
+        ? 'history'
+        : actionable
+          ? 'attention'
+          : terminal || ticketStatus === 'completed'
+            ? 'history'
+            : 'working'
       const messages = run.messages.filter(
         (message) =>
           (message.taskId && message.taskId === task.id) ||
@@ -910,6 +957,7 @@ export function buildRunRows(snapshot: RunBoardSnapshot, now: number | Date = Da
         run.workers.find((candidate) => message.dispatchId && candidate.dispatchId === message.dispatchId) ||
         run.workers.find((candidate) => candidate.terminal && candidate.terminal === message.from)
       const loc = locateRunContext(run, snapshot.workspaces, snapshot.projects, worker)
+      const historical = !runHasLiveWorker && isStale(message.createdAt || run.updatedAt)
       rows.push({
         key: `${run.host}:${run.runId}:msg:${message.id}`,
         id: runMessageCardId(run.host, run.runId, message.id),
@@ -924,7 +972,7 @@ export function buildRunRows(snapshot: RunBoardSnapshot, now: number | Date = Da
         title: message.subject || (evaluation.actionable ? '等待你回复' : '已处理消息'),
         status: message.type,
         ticketStatus: 'unanswered',
-        section: evaluation.actionable ? 'attention' : 'history',
+        section: evaluation.actionable && !historical ? 'attention' : 'history',
         agent: loc.agent,
         workspace: loc.workspace,
         workspaceName: loc.workspaceName,

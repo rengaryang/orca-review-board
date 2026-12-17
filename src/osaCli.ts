@@ -4,11 +4,13 @@
 import { environmentArgs, runOrcaJson, runOrcaText, type RunOrcaJson } from './orcaCli'
 import { MIN_ORCA_VERSION, versionAtLeast, type RuntimeProbe } from './osaProtocol'
 import type { BoardHost } from './protocol'
+import { getSharedCliLimiter, type CliLimiter } from './cliLimiter'
 
 const CLI_TIMEOUT_MS = 25_000
-const READ_CACHE_TTL_MS = 15_000
+const READ_CLI_TIMEOUT_MS = 10_000
+const READ_CACHE_TTL_MS = 30_000
 const PROBE_CACHE_TTL_MS = 5 * 60_000
-const DEFAULT_CONCURRENCY = 5
+const DEFAULT_CONCURRENCY = 4
 
 export type OsaCliErrorCode =
   | 'cli_not_found'
@@ -144,7 +146,7 @@ export interface ExecResult {
   error?: string
 }
 
-export type OsaRunJson = (args: string[], timeoutMs?: number) => Promise<ExecResult>
+export type OsaRunJson = (args: string[], timeoutMs?: number, signal?: AbortSignal) => Promise<ExecResult>
 export type OsaRunText = (args: string[], timeoutMs?: number) => Promise<{ ok: boolean; stdout?: string; error?: string }>
 
 export interface OsaCliOptions {
@@ -154,11 +156,16 @@ export interface OsaCliOptions {
   cacheTtlMs?: number
   probeTtlMs?: number
   concurrency?: number
+  limiter?: CliLimiter
   minimumVersion?: string
 }
 
 export interface ReadOptions {
   force?: boolean
+  /** Epoch ms by which this read should finish; every CLI call is clamped to the remaining budget. */
+  deadlineAt?: number
+  /** Optional cancellation signal shared by the calls of one refresh/scan. */
+  signal?: AbortSignal
 }
 
 interface CacheEntry {
@@ -200,6 +207,7 @@ export class OsaCli {
   private readonly cacheTtlMs: number
   private readonly probeTtlMs: number
   private readonly concurrency: number
+  private readonly limiter: CliLimiter
   private readonly minimumVersion: string
   private readonly readCache = new Map<string, CacheEntry>()
   private readonly inFlight = new Map<string, Promise<unknown>>()
@@ -208,12 +216,13 @@ export class OsaCli {
   private probeCache?: ProbeEntry
 
   constructor(options: OsaCliOptions = {}) {
-    this.runJson = options.run ?? runOrcaJson
+    this.runJson = options.run ?? ((args, timeoutMs, signal) => runOrcaJson(args, timeoutMs, undefined, signal))
     this.runText = options.runText ?? runOrcaText
     this.now = options.now ?? Date.now
     this.cacheTtlMs = options.cacheTtlMs ?? READ_CACHE_TTL_MS
     this.probeTtlMs = options.probeTtlMs ?? PROBE_CACHE_TTL_MS
     this.concurrency = Math.max(1, options.concurrency ?? DEFAULT_CONCURRENCY)
+    this.limiter = options.limiter ?? getSharedCliLimiter()
     this.minimumVersion = options.minimumVersion ?? MIN_ORCA_VERSION
   }
 
@@ -224,9 +233,10 @@ export class OsaCli {
       const cached = this.readCache.get(key)
       if (cached && this.now() - cached.at < this.cacheTtlMs) return cached.value as T
     }
+    this.assertBudget(options)
     const existing = this.inFlight.get(key)
     if (existing) return existing as Promise<T>
-    const pending = this.executeStructured<T>(args)
+    const pending = this.executeStructured<T>(args, {}, options)
       .then((value) => {
         this.readCache.set(key, { at: this.now(), value })
         return value
@@ -605,16 +615,40 @@ export class OsaCli {
     return value as T
   }
 
-  private async executeStructured<T>(args: readonly string[], policy: CommandPolicy = {}): Promise<T> {
+  private assertBudget(options: ReadOptions): void {
+    if (options.signal?.aborted) {
+      throw new OsaCliError('Orca 命令已取消', { code: 'aborted', command: 'orca' })
+    }
+    if (options.deadlineAt !== undefined && options.deadlineAt - this.now() <= 0) {
+      throw new OsaCliError('刷新时间预算已用尽', { code: 'timeout', command: 'orca', retryable: true })
+    }
+  }
+
+  private effectiveTimeout(options: ReadOptions): number {
+    if (options.deadlineAt === undefined) return CLI_TIMEOUT_MS
+    const remaining = options.deadlineAt - this.now()
+    if (remaining <= 0) {
+      throw new OsaCliError('刷新时间预算已用尽', { code: 'timeout', command: 'orca', retryable: true })
+    }
+    return Math.max(1, Math.min(READ_CLI_TIMEOUT_MS, remaining))
+  }
+
+  private async executeStructured<T>(
+    args: readonly string[],
+    policy: CommandPolicy = {},
+    options: ReadOptions = {}
+  ): Promise<T> {
     assertCommandAllowed(args, policy)
     const finalArgs = args.includes('--json') ? [...args] : [...args, '--json']
     const response = await this.withSlot(async () => {
-      const result = await this.runJson(finalArgs, CLI_TIMEOUT_MS)
+      this.assertBudget(options)
+      const timeoutMs = this.effectiveTimeout(options)
+      const result = await this.limiter.run(() => this.runJson(finalArgs, timeoutMs, options.signal))
       if (!result.ok) {
         const message = result.error || 'Orca CLI 执行失败'
         const lower = message.toLowerCase()
         throw new OsaCliError(message, {
-          code: /timeout|timed out|timeout/i.test(lower)
+          code: /timeout|timed out|timeout|预算已用尽|已取消|aborted/i.test(lower)
             ? 'timeout'
             : /enoent|not found/i.test(lower)
               ? 'cli_not_found'

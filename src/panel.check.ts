@@ -152,7 +152,7 @@ function makeDoctorReport(): DoctorReport {
     cliVersion: '1.4.312',
     runtimeVersion: '1.4.312',
     contractOk: true,
-    manifest: { version: '0.2.0', engines: '>=1.4.248', requiredVersion: '1.4.248', compatible: true },
+    manifest: { version: '0.2.1', engines: '>=1.4.248', requiredVersion: '1.4.248', compatible: true },
     bundle: { applicable: false, version: '', ok: true, skills: [] },
     storage: { schemaVersion: 1, supported: 1, readOnly: false },
     host: { api: { major: 1, minor: 10 }, available: ['workspace.open'], missing: [] },

@@ -85,6 +85,7 @@ const runAgent = atom<string>(ALL)
 const runStatus = atom<string>(ALL)
 const runGroup = atom<RunGroupMode>('run')
 const runLimit = atom<number>(40)
+const runShowHistory = atom<boolean>(false)
 const runExpanded = atom<Record<string, boolean>>({})
 const runDetails = atom<Record<string, RunDetail>>({})
 const runDetailLoading = atom<Record<string, boolean>>({})
@@ -184,14 +185,25 @@ async function fetchBoard(refresh: boolean): Promise<void> {
   }
 }
 
-async function fetchRuns(force: boolean, limitOverride?: number): Promise<void> {
+async function fetchRuns(force: boolean, limitOverride?: number, includeHistoryOverride?: boolean): Promise<void> {
   if (!read(runBoard)) set(runLoading, true)
   try {
     const query = read(runQuery).trim()
-    const input: { query?: string; force?: boolean; limit?: number; priorityRunIds?: string[] } = {}
+    const includeHistory =
+      includeHistoryOverride === true ||
+      (read(board)?.settings.showCompleted ?? false) ||
+      read(runShowHistory)
+    const input: {
+      query?: string
+      force?: boolean
+      limit?: number
+      priorityRunIds?: string[]
+      includeHistory?: boolean
+    } = {}
     if (query) input.query = query
     if (force) input.force = true
     if (limitOverride) input.limit = limitOverride
+    if (includeHistory) input.includeHistory = true
     const priority = new Set<string>()
     const expanded = read(runExpanded)
     for (const [key, open] of Object.entries(expanded)) {
@@ -211,7 +223,7 @@ async function fetchRuns(force: boolean, limitOverride?: number): Promise<void> 
             project: read(runProject),
             agent: read(runAgent),
             status: read(runStatus),
-            includeHistory: boardSnap?.settings.showCompleted ?? false
+            includeHistory: (boardSnap?.settings.showCompleted ?? false) || read(runShowHistory)
           })
         ) {
           priority.add(row.runId)
@@ -528,6 +540,10 @@ function sourceLabel(card: ReviewCard): string | null {
   return null
 }
 
+function isRunTicketCard(card: ReviewCard): boolean {
+  return card.source === 'task' || card.source === 'message' || card.source === 'run'
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('board.changed', (snap) => {
@@ -536,13 +552,18 @@ export function setup(ctx: PanelContext): void {
   )
   ctx.subscriptions.push(plugin.on('runs.scan.done', (result) => set(runScanResult, result)))
   ctx.subscriptions.push(plugin.on('runs.doctor.done', (report) => set(runDoctorReport, report)))
+  ctx.subscriptions.push(
+    plugin.on('runs.changed', (snapshot) => {
+      set(runBoard, snapshot)
+    })
+  )
   ctx.subscriptions.push({
     dispose: () => {
       clearTimeout(searchTimer)
     }
   })
   void fetchBoard(true)
-  void fetchRuns(true)
+  void fetchRuns(false)
   void fetchDoctor(false)
 }
 
@@ -1372,10 +1393,12 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   const doctorBusy = read(runDoctorBusy)
   const doctor = read(runDoctorReport)
   const doctorError = read(runDoctorError)
-  const includeHistory = data.settings.showCompleted
+  const includeHistory = data.settings.showCompleted || read(runShowHistory)
 
   const effective: RunBoardSnapshot = boardData || emptyRunBoardSnapshot(data.refreshedAt)
   const rows = buildRunRows(effective, Date.now())
+  const historyCount = rows.filter((row) => row.section === 'history').length
+  const attentionCount = rows.filter((row) => row.section === 'attention').length
   const filteredRows = rows.filter((row) =>
     runRowMatches(row, {
       host: selectedHost,
@@ -1465,11 +1488,20 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
 
   return (
     <Stack gap="sm">
-      <Separator />
       <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="xs" align="center" wrap>
           <Heading level={3}>Run / 工单</Heading>
+          {attentionCount > 0 ? <Badge tone="danger">待处理 {attentionCount}</Badge> : null}
           <Badge tone="neutral">Run {effective.stats.totalRuns}</Badge>
+          {effective.stats.blockedTasks > 0 ? (
+            <Badge tone="danger">阻塞 {effective.stats.blockedTasks}</Badge>
+          ) : null}
+          {effective.stats.failedTasks > 0 ? (
+            <Badge tone="danger">失败 {effective.stats.failedTasks}</Badge>
+          ) : null}
+          {effective.stats.overduePendingTasks > 0 ? (
+            <Badge tone="danger">到期复查 {effective.stats.overduePendingTasks}</Badge>
+          ) : null}
           {effective.stats.completedTasks > 0 ? (
             <Badge tone="success">已完成 {effective.stats.completedTasks}</Badge>
           ) : null}
@@ -1477,86 +1509,107 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
             <Badge tone="accent">活动 {effective.stats.activeTasks}</Badge>
           ) : null}
         </Row>
-        <IconButton
-          icon="refresh"
-          label="刷新 Run / 工单"
-          tooltip="重新读取 Run / 工单并刷新缓存"
-          size="xs"
-          variant="ghost"
-          onPress={() => void fetchRuns(true)}
-        />
+        <Row gap="xs" align="center" wrap>
+          {data.settings.showCompleted ? (
+            <Badge tone="neutral">已显示历史</Badge>
+          ) : (
+            <Button
+              size="xs"
+              variant="outline"
+              onPress={() => {
+                const next = !read(runShowHistory)
+                set(runShowHistory, next)
+                if (next) void fetchRuns(true, undefined, true)
+              }}
+            >
+              {includeHistory ? '隐藏历史' : `显示历史${historyCount > 0 ? `（${historyCount}）` : ''}`}
+            </Button>
+          )}
+          <IconButton
+            icon="refresh"
+            label="刷新 Run / 工单"
+            tooltip="重新读取 Run / 工单并刷新缓存"
+            size="xs"
+            variant="ghost"
+            onPress={() => void fetchRuns(true)}
+          />
+        </Row>
       </Row>
 
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Text size="xs" muted>
-          {doctorText}
-        </Text>
-        <Button size="xs" variant="outline" disabled={doctorBusy} onPress={() => void fetchDoctor(true)}>
-          {doctorBusy ? '诊断中…' : '运行诊断'}
-        </Button>
-      </Row>
-
-      {doctor ? (
-        <Stack gap="xs">
-          <Text size="xs" muted>
-            manifest {doctor.manifest.version} · engines {doctor.manifest.engines}（
-            {doctor.manifest.compatible ? '兼容' : '不兼容'}） · bundle{' '}
-            {doctor.bundle.applicable ? (doctor.bundle.ok ? '完整' : '异常') : '不适用'} · storage schema{' '}
-            {doctor.storage.schemaVersion}/{doctor.storage.supported}
-            {doctor.storage.readOnly ? '（只读）' : ''} · host API{' '}
-            {doctor.host.api ? `${doctor.host.api.major}.${doctor.host.api.minor}` : '未知'}（缺失{' '}
-            {doctor.host.missing.length}）
-          </Text>
-          {doctorErrors.slice(0, 3).map((error, index) => (
-            <Text key={`de-${index}`} size="xs" tone="danger">
-              {error}
-            </Text>
-          ))}
-          {doctorWarnings.slice(0, 3).map((warning, index) => (
-            <Text key={`dw-${index}`} size="xs" tone="warning">
-              {warning}
-            </Text>
-          ))}
-        </Stack>
-      ) : snapshotDoctor && (snapshotDoctor.errors.length > 0 || snapshotDoctor.warnings.length > 0) ? (
-        <Stack gap="xs">
-          {snapshotDoctor.errors.slice(0, 2).map((error, index) => (
-            <Text key={`sde-${index}`} size="xs" tone="danger">
-              {error}
-            </Text>
-          ))}
-          {snapshotDoctor.warnings.slice(0, 2).map((warning, index) => (
-            <Text key={`sdw-${index}`} size="xs" tone="warning">
-              {warning}
-            </Text>
-          ))}
-        </Stack>
-      ) : null}
-
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Text size="xs" muted>
-          {scanText}
-        </Text>
-        <Button size="xs" variant="outline" disabled={scanBusy} onPress={() => void handleScanNow()}>
-          {scanBusy ? '扫描中…' : '立即扫描'}
-        </Button>
-      </Row>
-
-      {scanItems.length > 0 ? (
-        <Stack gap="xs">
-          {scanItems.slice(0, 5).map((item) => (
-            <Text key={item.key} size="xs" muted>
-              · {item.title}
-              {item.detail ? `：${item.detail}` : ''}
-            </Text>
-          ))}
-          {scan?.summary.itemsTruncated || scanItems.length > 5 ? (
+      <Collapsible title="队列巡检与 Doctor" defaultOpen={false}>
+        <Stack gap="sm">
+          <Row justify="between" align="center" gap="xs" wrap>
             <Text size="xs" muted>
-              另有 {Math.max(0, scan!.summary.total - 5)} 项巡检发现，详见卡片与 Run 列表。
+              {doctorText}
             </Text>
+            <Button size="xs" variant="outline" disabled={doctorBusy} onPress={() => void fetchDoctor(true)}>
+              {doctorBusy ? '诊断中…' : '运行诊断'}
+            </Button>
+          </Row>
+
+          {doctor ? (
+            <Stack gap="xs">
+              <Text size="xs" muted>
+                manifest {doctor.manifest.version} · engines {doctor.manifest.engines}（
+                {doctor.manifest.compatible ? '兼容' : '不兼容'}） · bundle{' '}
+                {doctor.bundle.applicable ? (doctor.bundle.ok ? '完整' : '异常') : '不适用'} · storage schema{' '}
+                {doctor.storage.schemaVersion}/{doctor.storage.supported}
+                {doctor.storage.readOnly ? '（只读）' : ''} · host API{' '}
+                {doctor.host.api ? `${doctor.host.api.major}.${doctor.host.api.minor}` : '未知'}（缺失{' '}
+                {doctor.host.missing.length}）
+              </Text>
+              {doctorErrors.slice(0, 3).map((error, index) => (
+                <Text key={`de-${index}`} size="xs" tone="danger">
+                  {error}
+                </Text>
+              ))}
+              {doctorWarnings.slice(0, 3).map((warning, index) => (
+                <Text key={`dw-${index}`} size="xs" tone="warning">
+                  {warning}
+                </Text>
+              ))}
+            </Stack>
+          ) : snapshotDoctor && (snapshotDoctor.errors.length > 0 || snapshotDoctor.warnings.length > 0) ? (
+            <Stack gap="xs">
+              {snapshotDoctor.errors.slice(0, 2).map((error, index) => (
+                <Text key={`sde-${index}`} size="xs" tone="danger">
+                  {error}
+                </Text>
+              ))}
+              {snapshotDoctor.warnings.slice(0, 2).map((warning, index) => (
+                <Text key={`sdw-${index}`} size="xs" tone="warning">
+                  {warning}
+                </Text>
+              ))}
+            </Stack>
+          ) : null}
+
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Text size="xs" muted>
+              {scanText}
+            </Text>
+            <Button size="xs" variant="outline" disabled={scanBusy} onPress={() => void handleScanNow()}>
+              {scanBusy ? '扫描中…' : '立即扫描'}
+            </Button>
+          </Row>
+
+          {scanItems.length > 0 ? (
+            <Stack gap="xs">
+              {scanItems.slice(0, 5).map((item) => (
+                <Text key={item.key} size="xs" muted>
+                  · {item.title}
+                  {item.detail ? `：${item.detail}` : ''}
+                </Text>
+              ))}
+              {scan?.summary.itemsTruncated || scanItems.length > 5 ? (
+                <Text size="xs" muted>
+                  另有 {Math.max(0, scan!.summary.total - 5)} 项巡检发现，详见卡片与 Run 列表。
+                </Text>
+              ) : null}
+            </Stack>
           ) : null}
         </Stack>
-      ) : null}
+      </Collapsible>
 
       {effective.cache?.truncated ? (
         <Callout tone="warning" title="缓存已裁剪">
@@ -1770,12 +1823,17 @@ export default function Panel() {
       if (h.reviewCount > 0) stats.push(`待审 ${h.reviewCount}`)
       if (h.workingCount > 0) stats.push(`运行 ${h.workingCount}`)
       if (h.error) stats.push('同步失败')
+      else if (h.syncing) stats.push('同步中')
+      else if (h.stale) stats.push('使用缓存')
       const suffix = stats.length > 0 ? `（${stats.join(' / ')}）` : ''
       return { value: h.key, label: `${h.name}${suffix}` }
     })
   ]
   const validHostFilter = hostOptions.some((o) => o.value === selectedHost) ? selectedHost : ALL_HOSTS
-  const hostScopedCards = validHostFilter === ALL_HOSTS ? data.cards : data.cards.filter((c) => c.env === validHostFilter)
+  const hostScopedCards = (validHostFilter === ALL_HOSTS
+    ? data.cards
+    : data.cards.filter((c) => c.env === validHostFilter)
+  ).filter((c) => !c.historical)
   const hostScopedWorkspaces =
     validHostFilter === ALL_HOSTS
       ? data.workspaces
@@ -1827,9 +1885,13 @@ export default function Panel() {
     : hostScopedCards
 
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
+  const runReviewCards = reviewCards.filter(isRunTicketCard)
+  const mainReviewCards = reviewCards.filter((c) => !isRunTicketCard(c))
+  const botNeedsYouCards = mainReviewCards.filter((c) => c.source === 'bot-item')
+  const sessionReviewCards = mainReviewCards.filter((c) => c.source !== 'bot-item')
   const workingCards = visibleCards.filter((c) => c.bucket === 'working')
+  const mainWorkingCards = workingCards.filter((c) => !isRunTicketCard(c))
   const doneCards = visibleCards.filter((c) => c.bucket === 'done')
-  const botNeedsYouCards = reviewCards.filter((c) => c.source === 'bot-item')
   const urgentCount = data.runSummary?.urgent ?? 0
 
   return (
@@ -1839,7 +1901,8 @@ export default function Panel() {
           <Heading level={2}>审查看板</Heading>
           <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
           {urgentCount > 0 ? <Badge tone="danger">紧急 {urgentCount}</Badge> : null}
-          {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
+          {runReviewCards.length > 0 ? <Badge tone="warning">Run 待处理 {runReviewCards.length}</Badge> : null}
+          {mainWorkingCards.length > 0 ? <Badge tone="accent">进行中 {mainWorkingCards.length}</Badge> : null}
         </Row>
         <IconButton
           icon="refresh"
@@ -1917,36 +1980,30 @@ export default function Panel() {
             ) : null}
           </Row>
           <Text size="xs" muted>
-            {reviewCards.length} 条
+            {mainReviewCards.length} 条
           </Text>
         </Row>
 
         {botNeedsYouCards.length > 0 ? (
           <Callout tone="warning" title={`Bot 需要你确认（${botNeedsYouCards.length}）`} icon="bell">
             <Stack gap="xs">
-              {botNeedsYouCards.slice(0, 3).map((card) => (
-                <Text key={card.id} size="xs">
-                  {card.botName || 'Bot'} · {card.title}
-                  {card.questionGist ? `：${card.questionGist}` : ''}
-                </Text>
+              {botNeedsYouCards.map((card) => (
+                <BotNeedsYouCardView key={card.id} card={card} />
               ))}
-              {botNeedsYouCards.length > 3 ? (
-                <Text size="xs" muted>
-                  另有 {botNeedsYouCards.length - 3} 条待确认。
-                </Text>
-              ) : null}
             </Stack>
           </Callout>
         ) : null}
 
-        {reviewCards.length === 0 ? (
+        {mainReviewCards.length === 0 ? (
           <EmptyState
             icon="check"
             title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
             description={
-              effectiveWorkspace && hostScopedReviewCount > 0
-                ? `其他工作区还有 ${hostScopedReviewCount} 条待审查对话。`
-                : '助手回复或 Run 工单需要处理时会自动停在这里，直到你回复或手动点「确认完成」。'
+              runReviewCards.length > 0
+                ? `Run / 工单区域有 ${runReviewCards.length} 项待处理，展开下方「Run / 工单」查看。`
+                : effectiveWorkspace && hostScopedReviewCount > 0
+                  ? `其他工作区还有 ${hostScopedReviewCount} 条待审查对话。`
+                  : '助手回复或 Run 工单需要处理时会自动停在这里，直到你回复或手动点「确认完成」。'
             }
           >
             {effectiveWorkspace && hostScopedReviewCount > 0 ? (
@@ -1955,17 +2012,19 @@ export default function Panel() {
               </Button>
             ) : null}
           </EmptyState>
-        ) : (
+        ) : sessionReviewCards.length > 0 ? (
           <Stack gap="xs">
-            {reviewCards.map((card) =>
-              card.source === 'bot-item' ? (
-                <BotNeedsYouCardView key={card.id} card={card} />
-              ) : (
-                <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
-              )
-            )}
+            {sessionReviewCards.map((card) => (
+              <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
+            ))}
           </Stack>
-        )}
+        ) : null}
+
+        {mainReviewCards.length > 0 && runReviewCards.length > 0 ? (
+          <Text size="xs" muted>
+            Run / 工单区域另有 {runReviewCards.length} 项待处理，已归入下方独立区域，不混入主队列。
+          </Text>
+        ) : null}
       </Stack>
 
       <Separator />
@@ -1974,24 +2033,38 @@ export default function Panel() {
         <Row justify="between" align="center">
           <Heading level={3}>进行中</Heading>
           <Text size="xs" muted>
-            {workingCards.length} 条
+            {mainWorkingCards.length} 条
           </Text>
         </Row>
 
-        {workingCards.length === 0 ? (
+        {mainWorkingCards.length === 0 ? (
           <Text size="xs" muted>
-            当前没有正在运行的对话。
+            {workingCards.length > 0
+              ? '当前没有正在运行的对话；Run / 工单执行进度见下方「Run / 工单」区域。'
+              : '当前没有正在运行的对话。'}
           </Text>
         ) : (
           <Stack gap="xs">
-            {workingCards.map((card) => (
+            {mainWorkingCards.map((card) => (
               <WorkingCardView key={card.id} card={card} />
             ))}
           </Stack>
         )}
       </Stack>
 
-      <RunBoardSection data={data} />
+      <Separator />
+
+      <Collapsible
+        title="Run / 工单"
+        description={
+          runReviewCards.length > 0
+            ? `次级区域 · 待处理 ${runReviewCards.length} 项，仅显示当前活跃或近期 Run / 工单，历史默认折叠`
+            : '次级区域 · 仅显示当前活跃或近期 Run / 工单，历史默认折叠'
+        }
+        defaultOpen={false}
+      >
+        <RunBoardSection data={data} />
+      </Collapsible>
 
       {data.settings.showCompleted ? (
         <Stack gap="xs">

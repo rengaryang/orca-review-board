@@ -13,6 +13,14 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
+async function openRunSection(target: TestPanel): Promise<void> {
+  await target.toggle({ type: 'Collapsible', label: 'Run / 工单' })
+}
+
+async function openScanSection(target: TestPanel): Promise<void> {
+  await target.toggle({ type: 'Collapsible', label: '队列巡检与 Doctor' })
+}
+
 function sampleSnapshot(showCompleted = false): BoardSnapshot {
   return {
     cards: [
@@ -367,7 +375,7 @@ function sampleDoctorReport(): DoctorReport {
     runtimeVersion: '1.4.312',
     contractOk: true,
     manifest: {
-      version: '0.2.0',
+      version: '0.2.1',
       engines: '>=1.4.248',
       requiredVersion: '1.4.248',
       compatible: true
@@ -447,7 +455,7 @@ function runCard(): ReviewCard {
   }
 }
 
-test('shows Run/工单 section, cache banner, grouping, scan and doctor controls, and unified run cards', async () => {
+test('shows Run/工单 in a secondary collapsible section with cache, grouping, scan and doctor controls', async () => {
   const snap = sampleSnapshot(false)
   snap.cards.push(runCard())
   snap.counts = { review: 2, working: 1, done: 1 }
@@ -515,7 +523,17 @@ test('shows Run/工单 section, cache banner, grouping, scan and doctor controls
   })
 
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ text: 'Run / 工单' }))
+
+  // Main review queue stays clean: the run card is not mixed into 待我审查.
+  assert.equal(panel.find({ type: 'Text', text: /合并登录修复/ }), null)
+  assert.equal(panel.find({ type: 'Text', text: /登录修复/ }), null)
+  assert.equal(panel.findAll({ role: 'button', text: '确认完成' }).length, 1)
+
+  // Run / ticket area and its scan/doctor controls live in secondary collapsibles.
+  await openRunSection(panel)
+  assert.ok(panel.find({ text: /Run \/ 工单/ }))
+  assert.equal(panel.find({ role: 'button', text: '立即扫描' }), null)
+  await openScanSection(panel)
   assert.ok(panel.find({ text: /控制面正常/ }))
   assert.ok(panel.find({ text: /缓存已裁剪/ }))
   assert.ok(panel.find({ text: /省略 2 个 Run/ }))
@@ -525,6 +543,7 @@ test('shows Run/工单 section, cache banner, grouping, scan and doctor controls
   assert.ok(panel.findAll({ text: '工单' }).length >= 1)
   assert.ok(panel.findAll({ role: 'button', text: '确认完成' }).length >= 2)
 
+  assert.ok(panel.find({ text: /控制面正常/ }))
   // Scan now updates the summary.
   await panel.press({ role: 'button', text: '立即扫描' })
   assert.equal(scanCalls, 1)
@@ -534,7 +553,7 @@ test('shows Run/工单 section, cache banner, grouping, scan and doctor controls
   // Run doctor refreshes and renders manifest/storage/host details.
   await panel.press({ role: 'button', text: '运行诊断' })
   assert.ok(doctorCalls >= 2)
-  assert.ok(panel.find({ text: /manifest 0\.2\.0/ }))
+  assert.ok(panel.find({ text: /manifest 0\.2\.1/ }))
   assert.ok(panel.find({ text: /storage schema\s*1\s*\/\s*1/ }))
 
   // Status filter narrows rows; grouping select changes group header.
@@ -576,6 +595,7 @@ test('opens Run detail, paginates worker history and replies to a message', asyn
   })
 
   panel = await mount(panelModule, { host })
+  await openRunSection(panel)
   // Expand the blocked task row detail.
   const detailButtons = panel.findAll({ role: 'button', text: '详情' })
   assert.ok(detailButtons.length > 0)
@@ -753,4 +773,108 @@ test('renders Bot Needs you items prominently, expands details, filters by host 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
   assert.deepEqual(panel.refusals, [])
+})
+
+test('keeps historical run cards out of the main queue and counts, and shows run history only on demand', async () => {
+  const DAY = 24 * 60 * 60 * 1000
+  const oldIso = new Date(Date.now() - 5 * DAY).toISOString()
+  const recentIso = new Date().toISOString()
+  const snap = sampleSnapshot(false)
+  const activeRun = {
+    ...runCard(),
+    id: 'runcard::local::run_1::task::t_blocked',
+    updatedAt: Date.now(),
+    reviewSinceAt: Date.now()
+  }
+  const historicalRun = {
+    ...runCard(),
+    id: 'runcard::local::run_old::task::t_old',
+    historical: true,
+    title: '历史旧阻塞',
+    runId: 'run_old',
+    runName: '旧 Run',
+    taskId: 't_old',
+    updatedAt: Date.parse(oldIso),
+    reviewSinceAt: Date.parse(oldIso)
+  }
+  snap.cards = [...snap.cards.filter((card) => card.id === 'c-review'), activeRun, historicalRun]
+  snap.counts = { review: 2, working: 1, done: 1 }
+  snap.runSummary = {
+    totalRuns: 2,
+    activeTasks: 0,
+    completedTasks: 0,
+    blockedTasks: 2,
+    failedTasks: 0,
+    overduePendingTasks: 0,
+    unansweredMessages: 0,
+    noRouterRuns: 0,
+    urgent: 2,
+    todo: 2,
+    truncated: false,
+    omittedRuns: 0,
+    omittedTasks: 0,
+    omittedMessages: 0,
+    omittedWorkspaces: 0,
+    warnings: []
+  }
+  const runSnap = sampleRunSnapshot()
+  const baseRun = runSnap.runs[0]
+  runSnap.runs = [
+    {
+      ...baseRun,
+      runId: 'run_old',
+      name: '旧 Run',
+      updatedAt: oldIso,
+      workers: [],
+      messages: [],
+      tasks: [
+        {
+          ...baseRun.tasks[0],
+          id: 't_old',
+          runId: 'run_old',
+          title: '历史旧阻塞',
+          updatedAt: oldIso
+        }
+      ]
+    },
+    {
+      ...baseRun,
+      runId: 'run_1',
+      updatedAt: recentIso,
+      workers: [{ ...baseRun.workers[0], liveness: 'exited' }],
+      messages: [],
+      tasks: [{ ...baseRun.tasks[0], updatedAt: recentIso }]
+    }
+  ]
+  const runRequests: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': (input: unknown) => {
+        runRequests.push(input)
+        return runSnap
+      },
+      'runs.doctor': () => sampleDoctorReport()
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /待审 2/ }))
+  assert.ok(panel.find({ text: /Run 待处理 1/ }))
+  assert.equal(panel.find({ type: 'Text', text: /历史旧阻塞/ }), null)
+  assert.equal(panel.find({ type: 'Text', text: /合并登录修复/ }), null)
+  assert.equal(panel.findAll({ role: 'button', text: '确认完成' }).length, 1)
+
+  await openRunSection(panel)
+  assert.ok(panel.find({ type: 'Text', text: /合并登录修复/ }))
+  assert.equal(panel.find({ type: 'Text', text: /历史旧阻塞/ }), null)
+  assert.equal(panel.findAll({ role: 'button', text: '确认完成' }).length, 2)
+
+  await panel.press({ role: 'button', text: /显示历史/ })
+  assert.ok(panel.find({ type: 'Text', text: /历史旧阻塞/ }))
+  assert.ok(runRequests.some((request) => (request as { includeHistory?: boolean })?.includeHistory === true))
+  assert.ok(panel.find({ text: /待审 2/ }), 'history must not change main counts')
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
 })
