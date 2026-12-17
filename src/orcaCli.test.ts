@@ -21,17 +21,26 @@ const REMOTE_BOT_ID = '55555555-5555-4555-8555-555555555555'
 const BOT_ID = '66666666-6666-4666-8666-666666666666'
 const WORKER_ID = '77777777-7777-4777-8777-777777777777'
 
-function mockRunner(handler: (args: string[]) => unknown): { run: RunOrcaJson; calls: string[][] } {
+function mockRunner(handler: (args: string[]) => unknown): {
+  run: RunOrcaJson
+  calls: string[][]
+  timeouts: (number | undefined)[]
+  signals: (AbortSignal | undefined)[]
+} {
   const calls: string[][] = []
-  const run: RunOrcaJson = async (args) => {
+  const timeouts: (number | undefined)[] = []
+  const signals: (AbortSignal | undefined)[] = []
+  const run: RunOrcaJson = async (args, timeoutMs, _cwd, signal) => {
     calls.push([...args])
+    timeouts.push(timeoutMs)
+    signals.push(signal)
     const reply = handler(args)
     if (reply && typeof reply === 'object' && 'ok' in reply && typeof (reply as { ok: unknown }).ok === 'boolean') {
       return reply as { ok: boolean; result?: unknown; error?: string }
     }
     return { ok: true, result: reply }
   }
-  return { run, calls }
+  return { run, calls, timeouts, signals }
 }
 
 function baseResults(cmd: string): unknown {
@@ -681,4 +690,142 @@ test('discoverHosts caches briefly, tolerates command failures, and never throws
   const fallback = await throwing.discoverHosts()
   assert.equal(fallback.hosts[0].key, 'local')
   assert.ok(fallback.warnings.length > 0)
+})
+
+test('host reads clamp every CLI timeout to the refresh deadline and never spawn once the budget is spent', async () => {
+  const host: BoardHost = {
+    key: 'cndev',
+    name: 'cndev',
+    kind: 'remote',
+    id: 'env-1',
+    sshConnected: true
+  }
+  const clock = 1_000
+  const { run, calls, timeouts, signals } = mockRunner((args) => {
+    const cmd = commandOf(args)
+    if (cmd === 'agent list') {
+      return {
+        agents: [
+          {
+            orcaSessionId: REMOTE_AGENT_ID,
+            kind: 'chat',
+            agent: 'omp',
+            state: 'done',
+            workspace: 'hyctl',
+            title: '远端对话',
+            updatedAt: 200
+          }
+        ]
+      }
+    }
+    if (cmd === 'bot list') return { bots: [] }
+    return baseResults(cmd)
+  })
+  const adapter = createOrcaCliAdapter({ run, now: () => clock })
+  const controller = new AbortController()
+
+  const read = await adapter.listRemoteSessions(host, {
+    includeBots: true,
+    deadlineAt: clock + 3_000,
+    signal: controller.signal
+  })
+  assert.equal(read.ok, true)
+  assert.ok(calls.length >= 6)
+  assert.ok(timeouts.every((timeout) => typeof timeout === 'number' && timeout <= 3_000))
+  assert.ok(signals.every((signal) => signal === controller.signal))
+
+  // An already-expired deadline fails without invoking the runner.
+  const callsBeforeExpired = calls.length
+  const expired = await adapter.listRemoteSessions(host, { includeBots: true, deadlineAt: clock - 1 })
+  assert.equal(expired.ok, false)
+  assert.ok(expired.error?.includes('预算'))
+  assert.equal(calls.length, callsBeforeExpired)
+
+  // An aborted refresh signal also fails before spawning anything.
+  const aborted = new AbortController()
+  aborted.abort()
+  const cancelled = await adapter.listRemoteSessions(host, { includeBots: true, signal: aborted.signal })
+  assert.equal(cancelled.ok, false)
+  assert.ok(cancelled.error?.includes('取消'))
+  assert.equal(calls.length, callsBeforeExpired)
+})
+
+function testUuid(index: number): string {
+  return `aaaaaaaa-aaaa-4aaa-8aaa-${index.toString(16).padStart(12, '0')}`
+}
+
+test('Bot state probes are capped per poll while every Bot chat is still listed', async () => {
+  const ids = [1, 2, 3, 4, 5].map(testUuid)
+  const { run, calls } = mockRunner((args) => {
+    const cmd = commandOf(args)
+    if (cmd === 'agent list') return { agents: [] }
+    if (cmd === 'bot list') return { bots: [{ name: 'mac-work', agent: 'codex' }] }
+    if (cmd === 'bot chats') {
+      return {
+        bot: 'mac-work',
+        chats: ids.map((id, index) => ({
+          id,
+          title: `任务 ${index}`,
+          lastActivityAt: index,
+          closed: false
+        }))
+      }
+    }
+    if (cmd === 'agent read') return { state: 'done', entries: [] }
+    return baseResults(cmd)
+  })
+  const adapter = createOrcaCliAdapter({ run })
+
+  const sessions = await adapter.listLocalSessions({ includeBots: true })
+  assert.equal(sessions.length, 5)
+  const probes = calls.filter((call) => commandOf(call) === 'agent read')
+  assert.equal(probes.length, 2, 'at most two Bot state probes per host read')
+  assert.ok(probes.every((call) => argValue(call, '--limit') === '1'))
+  assert.ok(sessions.every((session) => session.isBotChat))
+})
+
+test('launch delegation probes are capped per poll', async () => {
+  const ids = [11, 12, 13, 14, 15].map(testUuid)
+  const { run, calls } = mockRunner((args) => {
+    const cmd = commandOf(args)
+    if (cmd === 'agent list') {
+      return {
+        agents: ids.map((id, index) => ({
+          orcaSessionId: id,
+          kind: 'chat',
+          agent: 'codex',
+          state: 'working',
+          worktreeId: `wt-${index}`,
+          workspace: '实验项目',
+          title: `实验任务 ${index}`,
+          updatedAt: 500 + index
+        }))
+      }
+    }
+    if (cmd === 'worktree ps') {
+      return {
+        worktrees: ids.map((id, index) => ({
+          agents: [
+            {
+              orcaSessionId: id,
+              paneKey: `p-${index}`,
+              state: 'working',
+              prompt: `帮我完成实验 ${index}`
+            }
+          ]
+        }))
+      }
+    }
+    if (cmd === 'agent read') {
+      return { entries: [{ kind: 'message', role: 'user', text: '帮我完成实验' }] }
+    }
+    return baseResults(cmd)
+  })
+  const adapter = createOrcaCliAdapter({ run })
+
+  const sessions = await adapter.listLocalSessions({ includeBots: false })
+  assert.equal(sessions.length, 5)
+  const probes = calls.filter((call) => commandOf(call) === 'agent read')
+  assert.equal(probes.length, 2, 'at most two launch probes per host read')
+  assert.ok(probes.every((call) => argValue(call, '--limit') === '100'))
 })
