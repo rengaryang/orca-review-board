@@ -5,6 +5,7 @@ declare module 'node:child_process' {
     timeout?: number
     maxBuffer?: number
     env?: Record<string, string | undefined>
+    signal?: AbortSignal
   }
   /** Error Node hands `execFile`'s callback; `killed` is set when `timeout` or `maxBuffer` ended the process. */
   export interface ExecFileError extends Error {

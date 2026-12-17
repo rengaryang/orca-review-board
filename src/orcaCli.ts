@@ -22,6 +22,10 @@ export interface FocusNativeChatOptions {
 export interface ReadOptions {
   /** Also read Bot chats through `orca bot chats` (chats without an open tab are invisible to `agent list`). */
   includeBots: boolean
+  /** Epoch ms by which this host read should finish; every CLI call is clamped to the remaining time. */
+  deadlineAt?: number
+  /** Optional cancellation signal shared by the calls that make up one refresh. */
+  signal?: AbortSignal
 }
 
 /** Result of reading one paired server; a failed read never throws so other hosts stay on the board. */
@@ -38,16 +42,22 @@ export interface HostDiscovery {
   warnings: string[]
 }
 
+export interface HostDiscoveryOptions {
+  deadlineAt?: number
+  signal?: AbortSignal
+}
+
 /** Runs one `orca ... --json` call; injectable so tests can assert argument routing without spawning the CLI. */
 export type RunOrcaJson = (
   args: string[],
   timeoutMs?: number,
-  cwd?: string
+  cwd?: string,
+  signal?: AbortSignal
 ) => Promise<{ ok: boolean; result?: unknown; error?: string }>
 
 export interface OrcaCliAdapter {
   /** This machine plus every paired Orca server, cached briefly; never throws. */
-  discoverHosts(): Promise<HostDiscovery>
+  discoverHosts(options?: HostDiscoveryOptions): Promise<HostDiscovery>
   /** Live sessions on this machine; throws when the local list cannot be read. */
   listLocalSessions(options: ReadOptions): Promise<LiveSession[]>
   /** Live sessions on one paired server; resolves with `ok: false` instead of throwing. */
@@ -65,7 +75,12 @@ export interface OrcaCliAdapter {
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
 const REMOTE_TIMEOUT_MS = 12_000
 const HOST_DISCOVERY_TTL_MS = 60_000
-const MAX_CHAT_STATE_PROBES_PER_POLL = 8
+const MAX_CHAT_STATE_PROBES_PER_POLL = 2
+const CHAT_STATE_PROBE_TIMEOUT_MS = 2_500
+const BOT_CHATS_TIMEOUT_MS = 4_000
+const MIN_SECONDARY_PROBE_BUDGET_MS = 1_200
+const MIN_BOT_CHATS_BUDGET_MS = 600
+const MIN_INBOX_FALLBACK_BUDGET_MS = 800
 
 function resolveOrcaExecutable(): string {
   const fromEnv = process.env.ORCA_CLI_COMMAND
@@ -99,14 +114,25 @@ function cleanCliEnv(): Record<string, string | undefined> {
 function runOrcaJson(
   args: string[],
   timeoutMs = 15000,
-  cwd?: string
+  cwd?: string,
+  signal?: AbortSignal
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
   const exe = resolveOrcaExecutable()
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ ok: false, error: 'Orca 命令已取消' })
+      return
+    }
     execFile(
       exe,
       args,
-      { cwd: cwd ?? tmpdir(), timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, env: cleanCliEnv() },
+      {
+        cwd: cwd ?? tmpdir(),
+        timeout: timeoutMs,
+        maxBuffer: 32 * 1024 * 1024,
+        env: cleanCliEnv(),
+        ...(signal ? { signal } : {})
+      },
       (err, stdout, stderr) => {
         if (stdout && stdout.trim()) {
           try {
@@ -125,12 +151,18 @@ function runOrcaJson(
         }
         if (err) {
           const timedOut =
-            err.killed === true || /ETIMEDOUT|timed out|timeout/i.test(stderr) || err.message.includes('maxBuffer')
+            err.killed === true ||
+            err.code === 'ABORT_ERR' ||
+            /ETIMEDOUT|timed out|timeout|aborted/i.test(stderr) ||
+            err.message.includes('maxBuffer') ||
+            /aborted/i.test(err.message)
+          const budgetLabel =
+            timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} 秒` : `${Math.max(1, Math.round(timeoutMs))}ms`
           resolve({
             ok: false,
             error:
               stderr.trim() ||
-              (timedOut ? `Orca 命令超时（${Math.round(timeoutMs / 1000)} 秒未响应）` : '') ||
+              (timedOut ? `Orca 命令超时（${budgetLabel}未响应）` : '') ||
               err.message ||
               '无法连接 Orca 运行时'
           })
@@ -1155,7 +1187,8 @@ export function applyWorktreeHierarchy(
 }
 
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
-const MAX_LAUNCH_PROBES_PER_POLL = 4
+const MAX_LAUNCH_PROBES_PER_POLL = 2
+const LAUNCH_PROBE_TIMEOUT_MS = 2_500
 
 // ---------------------------------------------------------------------------
 // Host discovery: `orca host list` + `orca environment list`
@@ -1342,13 +1375,39 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
   let discoveryInFlight: Promise<HostDiscovery> | null = null
 
   /** Never lets an injected/CLI runner rejection escape: every read path degrades to `ok: false`. */
-  const run: RunOrcaJson = (args, timeoutMs, cwd) =>
+  const run: RunOrcaJson = (args, timeoutMs, cwd, signal) =>
     Promise.resolve()
-      .then(() => rawRun(args, timeoutMs, cwd))
+      .then(() => rawRun(args, timeoutMs, cwd, signal))
       .catch((err: unknown) => ({
         ok: false,
         error: err instanceof Error && err.message ? err.message : String(err || 'Orca 命令执行失败')
       }))
+
+  interface CallBudget {
+    deadlineAt?: number
+    signal?: AbortSignal
+  }
+
+  function remainingMs(budget: CallBudget): number {
+    return budget.deadlineAt === undefined ? Number.POSITIVE_INFINITY : budget.deadlineAt - now()
+  }
+
+  /** Issue one CLI call with its own timeout clamped to the refresh deadline. */
+  async function runBounded(
+    args: string[],
+    timeoutMs: number,
+    cwd: string | undefined,
+    budget: CallBudget
+  ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+    if (budget.signal?.aborted) return { ok: false, error: 'Orca 命令已取消' }
+    let effectiveTimeout = timeoutMs
+    const remaining = remainingMs(budget)
+    if (remaining !== Number.POSITIVE_INFINITY) {
+      if (remaining <= 0) return { ok: false, error: '刷新时间预算已用尽' }
+      effectiveTimeout = Math.max(1, Math.min(timeoutMs, remaining))
+    }
+    return run(args, effectiveTimeout, cwd, budget.signal)
+  }
 
   async function tryClickNativeChat(
     title: string,
@@ -1434,12 +1493,13 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
     args: string[],
     sessionId: string,
     psPrompt: string,
-    timeout: number
+    budget: CallBudget
   ): Promise<{ ok: boolean; parsed: ParsedDelegatedLaunchPrompt | null }> {
-    const res = await run(
+    const res = await runBounded(
       ['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100', ...args],
-      timeout,
-      tmpdir()
+      LAUNCH_PROBE_TIMEOUT_MS,
+      tmpdir(),
+      budget
     )
     if (!res.ok) return { ok: false, parsed: null }
     const entries = rowsOf<{ kind?: string; role?: string; text?: string }>(res.result, 'entries')
@@ -1463,8 +1523,8 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
     env: string,
     args: string[],
     botList: unknown,
-    timeout: number,
-    budget: { used: number },
+    callBudget: CallBudget,
+    probeBudget: { used: number },
     knownIds: ReadonlySet<string>
   ): Promise<LiveSession[]> {
     // `orca bot list` on this machine also answers for paired servers; a bot whose `server` is another host is read there.
@@ -1475,27 +1535,37 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
       if (serverOn && serverOn !== env) continue
       bots.push({ name: bot.name, agent: bot.agent })
     }
+    if (bots.length === 0) return []
+    if (remainingMs(callBudget) < MIN_BOT_CHATS_BUDGET_MS) return []
 
     async function probeChatState(id: string, chat: RawBotChatRow): Promise<RawAgentState> {
       const cacheKey = scopeSessionId(env, id)
       const activityKey = chatActivityKey(chat)
       const cached = chatStateCache.get(cacheKey)
       if (cached && cached.activityKey === activityKey) return cached.state ?? 'done'
-      if (budget.used >= MAX_CHAT_STATE_PROBES_PER_POLL) return cached?.state ?? 'done'
-      budget.used += 1
-      const res = await run(
+      if (probeBudget.used >= MAX_CHAT_STATE_PROBES_PER_POLL) return cached?.state ?? 'done'
+      if (remainingMs(callBudget) < MIN_SECONDARY_PROBE_BUDGET_MS) return cached?.state ?? 'done'
+      probeBudget.used += 1
+      const res = await runBounded(
         ['agent', 'read', '--json', '--id', formatSessionRef(id), '--limit', '1', ...args],
-        timeout,
-        tmpdir()
+        CHAT_STATE_PROBE_TIMEOUT_MS,
+        tmpdir(),
+        callBudget
       )
-      const state = res.ok ? chatStateFromRead(res.result) : null
+      if (!res.ok) return cached?.state ?? 'done'
+      const state = chatStateFromRead(res.result)
       chatStateCache.set(cacheKey, { activityKey, state })
       return state ?? 'done'
     }
 
     const perBot = await Promise.all(
       bots.map(async ({ name, agent }): Promise<LiveSession[]> => {
-        const res = await run(['bot', 'chats', '--bot', name, '--all', '--json', ...args], timeout, tmpdir())
+        const res = await runBounded(
+          ['bot', 'chats', '--bot', name, '--all', '--json', ...args],
+          BOT_CHATS_TIMEOUT_MS,
+          tmpdir(),
+          callBudget
+        )
         if (!res.ok) return []
         const chats = rowsOf<RawBotChatRow>(res.result, 'chats')
         const mapped = await Promise.all(
@@ -1520,26 +1590,39 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
   }
 
   /** Reads and enriches every live session on one host; ids stay bare until the final mapping scopes them to the host. */
-  async function readHost(env: string, args: string[], includeBots: boolean): Promise<LiveSession[]> {
+  async function readHost(env: string, args: string[], options: ReadOptions): Promise<LiveSession[]> {
+    const includeBots = options.includeBots
+    const budget: CallBudget = { deadlineAt: options.deadlineAt, signal: options.signal }
     const timeout = env === LOCAL_HOST ? 15_000 : REMOTE_TIMEOUT_MS
     const [listRes, psRes, inboxResInitial, workersRes, runsRes, botsRes] = await Promise.all([
-      run(['agent', 'list', '--json', ...args], timeout),
-      run(['worktree', 'ps', '--limit', '200', '--json', ...args], timeout),
-      run(['orchestration', 'inbox', '--limit', '100', '--full', '--json', ...args], timeout),
-      run(['orchestration', 'worker-list', '--limit', '100', '--full', '--json', ...args], timeout),
-      run(['orchestration', 'run-list', '--full', '--json', ...args], timeout),
-      includeBots ? run(['bot', 'list', '--json', ...args], timeout) : Promise.resolve({ ok: true, result: null })
+      runBounded(['agent', 'list', '--json', ...args], timeout, undefined, budget),
+      runBounded(['worktree', 'ps', '--limit', '200', '--json', ...args], timeout, undefined, budget),
+      runBounded(['orchestration', 'inbox', '--limit', '100', '--full', '--json', ...args], timeout, undefined, budget),
+      runBounded(
+        ['orchestration', 'worker-list', '--limit', '100', '--full', '--json', ...args],
+        timeout,
+        undefined,
+        budget
+      ),
+      runBounded(['orchestration', 'run-list', '--full', '--json', ...args], timeout, undefined, budget),
+      includeBots
+        ? runBounded(['bot', 'list', '--json', ...args], timeout, undefined, budget)
+        : Promise.resolve({ ok: true, result: null })
     ])
     if (!listRes.ok) throw new Error(listRes.error || '读取对话列表失败')
     if (!psRes.ok) throw new Error(psRes.error || '读取后台子任务状态失败')
 
     // If `--limit 100 --full` fails transiently (e.g. oversized bodies), fall back gracefully to smaller pages.
     let inboxRes = inboxResInitial
-    if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-      inboxRes = await run(['orchestration', 'inbox', '--limit', '50', '--full', '--json', ...args], timeout)
-    }
-    if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-      inboxRes = await run(['orchestration', 'inbox', '--limit', '20', '--full', '--json', ...args], timeout)
+    for (const limit of [50, 20]) {
+      if (inboxRes.ok || (inboxRes.error || '').includes('Unknown command')) break
+      if (remainingMs(budget) < MIN_INBOX_FALLBACK_BUDGET_MS) break
+      inboxRes = await runBounded(
+        ['orchestration', 'inbox', '--limit', String(limit), '--full', '--json', ...args],
+        timeout,
+        undefined,
+        budget
+      )
     }
 
     const sessions: LiveSession[] = []
@@ -1568,7 +1651,7 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
     const knownAgentIds = new Set(sessions.map((s) => bareSessionId(s.id)))
     const botChats =
       includeBots && botsRes.ok
-        ? await readBotChats(env, args, botsRes.result, timeout, { used: 0 }, knownAgentIds)
+        ? await readBotChats(env, args, botsRes.result, budget, { used: 0 }, knownAgentIds)
         : []
     const uncovered = new Map<string, LiveSession>()
     for (const chat of botChats) uncovered.set(bareSessionId(chat.id), chat)
@@ -1619,7 +1702,11 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
       }
       const isActiveOrRecent =
         s.rawState === 'working' || (s.updatedAt > 0 && nowMs - s.updatedAt <= LAUNCH_PROBE_RECENT_WINDOW_MS)
-      if (isActiveOrRecent && probeQueue.length < MAX_LAUNCH_PROBES_PER_POLL) {
+      if (
+        isActiveOrRecent &&
+        probeQueue.length < MAX_LAUNCH_PROBES_PER_POLL &&
+        remainingMs(budget) >= MIN_SECONDARY_PROBE_BUDGET_MS
+      ) {
         probeQueue.push({ scopedId, sessionId: sid, prompt, promptKey })
       }
     }
@@ -1628,7 +1715,7 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
       const probed = await Promise.all(
         probeQueue.map(async (item) => ({
           ...item,
-          outcome: await probeLaunchDelegation(args, item.sessionId, item.prompt, timeout)
+          outcome: await probeLaunchDelegation(args, item.sessionId, item.prompt, budget)
         }))
       )
       for (const res of probed) {
@@ -1673,13 +1760,14 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
   }
 
   return {
-    discoverHosts(): Promise<HostDiscovery> {
+    discoverHosts(options?: HostDiscoveryOptions): Promise<HostDiscovery> {
       if (discoveryCache && now() - discoveryCache.at < HOST_DISCOVERY_TTL_MS) return Promise.resolve(discoveryCache.value)
       if (!discoveryInFlight) {
+        const budget: CallBudget = { deadlineAt: options?.deadlineAt, signal: options?.signal }
         discoveryInFlight = (async (): Promise<HostDiscovery> => {
           const [hostsRes, envsRes] = await Promise.all([
-            run(['host', 'list', '--json'], 15_000),
-            run(['environment', 'list', '--json'], 15_000)
+            runBounded(['host', 'list', '--json'], 15_000, undefined, budget),
+            runBounded(['environment', 'list', '--json'], 15_000, undefined, budget)
           ])
           const warnings: string[] = []
           if (!hostsRes.ok && !envsRes.ok) {
@@ -1695,7 +1783,8 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
             hosts: buildHostDiscovery(hostsRes.ok ? hostsRes.result : null, envsRes.ok ? envsRes.result : null),
             warnings
           }
-          discoveryCache = { at: now(), value }
+          // Do not pin a budget-expired/failed discovery for a full minute; the next refresh should retry.
+          if (hostsRes.ok || envsRes.ok) discoveryCache = { at: now(), value }
           return value
         })().finally(() => {
           discoveryInFlight = null
@@ -1705,7 +1794,7 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
     },
 
     listLocalSessions(options: ReadOptions): Promise<LiveSession[]> {
-      return readHost(LOCAL_HOST, [], options.includeBots)
+      return readHost(LOCAL_HOST, [], options)
     },
 
     async listRemoteSessions(host: BoardHost, options: ReadOptions): Promise<HostRead> {
@@ -1713,11 +1802,17 @@ export function createOrcaCliAdapter(options: { run?: RunOrcaJson; now?: () => n
       if (host.sshConnected === false) {
         return { host, ok: false, sessions: [], error: `SSH 隧道未连接（${host.sshTarget || host.name}）` }
       }
+      if (options.signal?.aborted) {
+        return { host, ok: false, sessions: [], error: '读取已取消' }
+      }
+      if (options.deadlineAt !== undefined && options.deadlineAt - now() <= 0) {
+        return { host, ok: false, sessions: [], error: '刷新时间预算已用尽' }
+      }
       try {
         return {
           host,
           ok: true,
-          sessions: await readHost(host.key, environmentArgs(host.key), options.includeBots)
+          sessions: await readHost(host.key, environmentArgs(host.key), options)
         }
       } catch (err) {
         const message = err instanceof Error && err.message ? err.message : String(err)
