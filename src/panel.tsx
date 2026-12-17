@@ -31,6 +31,7 @@ import { CACHE_VERSION, migrateCache } from './osaCache'
 import {
   ACTIVE_TASK_STATUSES,
   emptyRunBoardSnapshot,
+  workerWindowEnded,
   type DoctorReport,
   type MessageView,
   type RunBoardSnapshot,
@@ -67,6 +68,13 @@ const notice = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: 
 const replyingId = atom<string | null>(null)
 const replyDraft = atom<string>('')
 const busyIds = atom<Record<string, boolean>>({})
+type RunActionKind = 'open' | 'reassess' | 'reply'
+type RunActionFeedbackTone = 'success' | 'warning' | 'danger' | 'neutral'
+interface RunActionFeedback {
+  tone: RunActionFeedbackTone
+  text: string
+}
+const runActionFeedback = atom<Record<string, RunActionFeedback>>({})
 const expandedId = atom<string | null>(null)
 const expandedUpdatedAt = atom<number>(0)
 const expandedText = atom<string>('')
@@ -115,6 +123,91 @@ function setBusy(id: string, flag: boolean): void {
     else delete next[id]
     return next
   })
+}
+
+function runActionBusyKey(key: string, kind: RunActionKind): string {
+  return `${key}:${kind}`
+}
+
+function setRunActionFeedback(key: string, feedback: RunActionFeedback | null): void {
+  update(runActionFeedback, (prev) => {
+    const next = { ...prev }
+    if (feedback) next[key] = feedback
+    else delete next[key]
+    return next
+  })
+}
+
+interface RunActionBusyState {
+  open: boolean
+  reassess: boolean
+  reply: boolean
+  complete: boolean
+  any: boolean
+}
+
+function runActionBusyState(key: string): RunActionBusyState {
+  const busy = read(busyIds)
+  const open = Boolean(busy[runActionBusyKey(key, 'open')])
+  const reassess = Boolean(busy[runActionBusyKey(key, 'reassess')])
+  const reply = Boolean(busy[runActionBusyKey(key, 'reply')])
+  const complete = Boolean(busy[key])
+  return { open, reassess, reply, complete, any: open || reassess || reply || complete }
+}
+
+function runActionSuccessText(kind: RunActionKind): string {
+  if (kind === 'open') return '已打开执行者窗口或工作区'
+  if (kind === 'reassess') return '已请求 Router 重新判断'
+  return '已发送回复'
+}
+
+function runActionFeedbackTone(ok: boolean, kind: RunActionKind, text: string): RunActionFeedbackTone {
+  const limited = /执行窗口已结束|已释放|headless|无法跳转|没有可显示|未确认|已请求远端/.test(text)
+  if (!ok) return limited ? 'warning' : 'danger'
+  return kind === 'open' && limited ? 'warning' : 'success'
+}
+
+function runActionBusyLabel(busy: RunActionBusyState): string {
+  if (busy.open) return '打开中…'
+  if (busy.reassess) return '重新判断中…'
+  if (busy.reply) return '发送中…'
+  if (busy.complete) return '确认中…'
+  return ''
+}
+
+function runActionFeedbackView(selection: RunSelectionLike, busyState?: RunActionBusyState) {
+  const feedback = read(runActionFeedback)[selection.key]
+  const busy = busyState ?? runActionBusyState(selection.key)
+  const busyText = runActionBusyLabel(busy)
+  if (!feedback && !busyText) return null
+  return (
+    <Stack gap="xs">
+      {busyText ? (
+        <Row gap="xs" align="center">
+          <Spinner label={busyText} />
+          <Text size="xs" muted>
+            {busyText}
+          </Text>
+        </Row>
+      ) : null}
+      {feedback ? (
+        <Callout
+          tone={feedback.tone}
+          icon={
+            feedback.tone === 'danger'
+              ? 'error'
+              : feedback.tone === 'success'
+                ? 'check'
+                : feedback.tone === 'warning'
+                  ? 'warning'
+                  : 'info'
+          }
+        >
+          <Text size="xs">{feedback.text}</Text>
+        </Callout>
+      ) : null}
+    </Stack>
+  )
 }
 
 function setDetailLoading(key: string, flag: boolean): void {
@@ -550,10 +643,19 @@ function toggleRunExpanded(key: string, selection?: RunSelectionLike): void {
 
 async function handleRunAction(
   selection: RunSelectionLike,
-  kind: 'open' | 'reassess' | 'reply',
+  kind: RunActionKind,
   text?: string
 ): Promise<void> {
-  const busyKey = `${selection.key}:${kind}`
+  const busyKey = runActionBusyKey(selection.key, kind)
+  if (read(busyIds)[busyKey]) return
+  const replyText = kind === 'reply' ? (text || '').trim() : text
+  if (kind === 'reply' && !replyText) {
+    const message = '请输入回复内容'
+    setRunActionFeedback(selection.key, { tone: 'warning', text: message })
+    set(notice, { tone: 'warning', text: message })
+    return
+  }
+  setRunActionFeedback(selection.key, null)
   setBusy(busyKey, true)
   try {
     const res = await plugin.request(
@@ -565,14 +667,20 @@ async function handleRunAction(
         ...(selection.dispatchId ? { dispatchId: selection.dispatchId } : {}),
         ...(selection.messageId ? { messageId: selection.messageId } : {}),
         kind,
-        ...(text ? { text } : {})
+        ...(replyText ? { text: replyText } : {})
       },
       { timeoutMs: 60000 }
     )
     if (res.snapshot) applySnapshot(res.snapshot)
+    const baseMessage = res.message || (res.ok ? runActionSuccessText(kind) : '操作失败')
+    const feedbackText = res.ok && res.receipt ? `${baseMessage}（已收到回执）` : baseMessage
+    setRunActionFeedback(selection.key, {
+      tone: runActionFeedbackTone(res.ok, kind, feedbackText),
+      text: feedbackText
+    })
     if (res.ok) {
       if (res.receipt) {
-        set(notice, { tone: 'neutral', text: `${res.message || '已完成'}${res.receipt ? '（已收到回执）' : ''}` })
+        set(notice, { tone: 'neutral', text: feedbackText })
       } else if (res.message) {
         set(notice, { tone: 'neutral', text: res.message })
       } else {
@@ -584,10 +692,12 @@ async function handleRunAction(
         await fetchRuns(false)
       }
     } else {
-      set(notice, { tone: 'danger', text: res.message || '操作失败' })
+      set(notice, { tone: 'danger', text: baseMessage })
     }
   } catch (err) {
-    set(notice, { tone: 'danger', text: `操作失败：${errorText(err)}` })
+    const message = `操作失败：${errorText(err)}`
+    setRunActionFeedback(selection.key, { tone: 'danger', text: message })
+    set(notice, { tone: 'danger', text: message })
   } finally {
     setBusy(busyKey, false)
   }
@@ -686,30 +796,44 @@ function RunDetailView({ selection }: { selection: RunSelectionLike }) {
   const expanded = read(runExpanded)
   const historyOpen = Boolean(expanded[historyKey])
   const messagesOpen = Boolean(expanded[`${detailKey}:messages`]) || (detail?.messages.length ?? 0) <= 3
+  const busy = runActionBusyState(selection.key)
+  const feedback = runActionFeedbackView(selection, busy)
 
   if (loading && !detail) {
     return (
-      <Row gap="xs" align="center">
-        <Spinner label="读取详情" />
-        <Text size="xs" muted>
-          正在读取 Run / 工单详情…
-        </Text>
-      </Row>
+      <Stack gap="xs">
+        {feedback}
+        <Row gap="xs" align="center">
+          <Spinner label="读取详情" />
+          <Text size="xs" muted>
+            正在读取 Run / 工单详情…
+          </Text>
+        </Row>
+      </Stack>
     )
   }
   if (error && !detail) {
-    return <Callout tone="danger">{error}</Callout>
+    return (
+      <Stack gap="xs">
+        {feedback}
+        <Callout tone="danger">{error}</Callout>
+      </Stack>
+    )
   }
   if (!detail) {
     return (
-      <Button size="xs" variant="ghost" onPress={() => void loadRunDetail(selection, 'latest')}>
-        加载详情
-      </Button>
+      <Stack gap="xs">
+        {feedback}
+        <Button size="xs" variant="ghost" onPress={() => void loadRunDetail(selection, 'latest')}>
+          加载详情
+        </Button>
+      </Stack>
     )
   }
 
   return (
     <Stack gap="xs">
+      {feedback}
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" muted>
           Run {detail.runId} · Router {detail.run.handle || '未绑定'} · {detail.run.hostName}
@@ -1065,7 +1189,6 @@ function BotNeedsYouCardView({ card }: { card: ReviewCard }) {
 }
 
 function ReviewCardView({ card, showLastReply }: { card: ReviewCard; showLastReply: boolean }) {
-  const isBusy = Boolean(read(busyIds)[card.id])
   const isReplying = read(replyingId) === card.id
   const isExpanded = read(expandedId) === card.id
   const detail = read(expandedText)
@@ -1074,6 +1197,8 @@ function ReviewCardView({ card, showLastReply }: { card: ReviewCard; showLastRep
   const displayTime = card.reviewSinceAt ?? card.updatedAt
   const isRunCard = Boolean(card.source && card.source !== 'session')
   const selection = isRunCard ? selectionFromCard(card) : null
+  const runBusy = selection ? runActionBusyState(selection.key) : null
+  const isBusy = Boolean(read(busyIds)[card.id]) || Boolean(runBusy?.any)
   const runCardExpanded = selection ? Boolean(read(runExpanded)[selection.key]) : false
   const status = cardTicketLabel(card)
   const source = sourceLabel(card)
@@ -1167,9 +1292,12 @@ function ReviewCardView({ card, showLastReply }: { card: ReviewCard; showLastRep
           variant={card.needsDecision ? 'solid' : 'outline'}
           icon="open-external"
           disabled={isBusy}
-          onPress={() => handleOpen(card.id)}
+          onPress={() => {
+            if (selection) void handleRunAction(selection, 'open')
+            else void handleOpen(card.id)
+          }}
         >
-          {card.needsDecision ? '去处理' : '去查看'}
+          {runBusy?.open ? '打开中…' : card.needsDecision ? '去处理' : '去查看'}
         </Button>
         {canReply ? (
           <Button
@@ -1215,7 +1343,7 @@ function ReviewCardView({ card, showLastReply }: { card: ReviewCard; showLastRep
             disabled={isBusy}
             onPress={() => selection && handleRunAction(selection, 'reassess')}
           >
-            交给 Router 重新判断
+            {runBusy?.reassess ? '重新判断中…' : '交给 Router 重新判断'}
           </Button>
         ) : null}
       </Row>
@@ -1245,6 +1373,7 @@ function ReviewCardView({ card, showLastReply }: { card: ReviewCard; showLastRep
         </Row>
       ) : null}
 
+      {isRunCard && selection ? runActionFeedbackView(selection, runBusy ?? undefined) : null}
       {isRunCard && selection && runCardExpanded ? <RunDetailView selection={selection} /> : null}
     </Box>
   )
@@ -1293,9 +1422,25 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
   )
 }
 
+function runOpenTooltip(row: RunRow): string {
+  const workerEnded = Boolean(
+    row.worker
+      ? workerWindowEnded(row.worker)
+      : row.run.workers.length > 0 && row.run.workers.every((candidate) => workerWindowEnded(candidate))
+  )
+  if (row.lost || workerEnded) {
+    return '执行窗口已结束/已释放，无法跳转到原窗口；可查看详情或确认完成'
+  }
+  if (row.host !== 'local') {
+    return '尝试定位远端执行窗口或工作区；远端为 headless 或窗口不可用时将给出真实原因'
+  }
+  return '打开执行者窗口或工作区'
+}
+
 function runRowView(row: RunRow) {
   const selection = selectionFromRow(row)
-  const isBusy = Boolean(read(busyIds)[selection.key])
+  const busy = runActionBusyState(selection.key)
+  const isBusy = busy.any
   const expanded = Boolean(read(runExpanded)[selection.key])
   const isReplying = read(runReplyKey) === selection.key
   const draft = read(runReplyDraft)
@@ -1367,10 +1512,11 @@ function runRowView(row: RunRow) {
           size="xs"
           variant="ghost"
           icon="open-external"
+          tooltip={runOpenTooltip(row)}
           disabled={isBusy}
           onPress={() => void handleRunAction(selection, 'open')}
         >
-          打开
+          {busy.open ? '打开中…' : '打开'}
         </Button>
         {row.section !== 'history' ? (
           <Button
@@ -1380,7 +1526,7 @@ function runRowView(row: RunRow) {
             disabled={isBusy}
             onPress={() => void handleComplete(selection.key)}
           >
-            确认完成
+            {busy.complete ? '确认中…' : '确认完成'}
           </Button>
         ) : null}
         {row.canReassess && row.section === 'attention' ? (
@@ -1390,7 +1536,7 @@ function runRowView(row: RunRow) {
             disabled={isBusy}
             onPress={() => void handleRunAction(selection, 'reassess')}
           >
-            交给 Router 重新判断
+            {busy.reassess ? '重新判断中…' : '交给 Router 重新判断'}
           </Button>
         ) : null}
         {canReply ? (
@@ -1433,10 +1579,11 @@ function runRowView(row: RunRow) {
             disabled={isBusy || !draft.trim()}
             onPress={() => void handleRunAction(selection, 'reply', read(runReplyDraft))}
           >
-            发送
+            {busy.reply ? '发送中…' : '发送'}
           </Button>
         </Row>
       ) : null}
+      {runActionFeedbackView(selection, busy)}
       {expanded ? <RunDetailView selection={selection} /> : null}
     </Box>
   )
@@ -1519,11 +1666,12 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   const overdueCount = rows.filter(
     (row) => row.section !== 'history' && row.ticketStatus === 'overdue-pending'
   ).length
-  const completedCount = rows.filter((row) => row.ticketStatus === 'completed').length
+  const completedRows = rows.filter((row) => row.ticketStatus === 'completed')
+  const completedCount = completedRows.length
   const activeCount = rows.filter(
     (row) => row.section !== 'history' && ACTIVE_TASK_STATUSES.has(row.ticketStatus)
   ).length
-  const runCount = effective.stats.totalRuns
+  const runCount = effective.runs.length
   const filteredRows = rows.filter((row) =>
     runRowMatches(row, {
       host: selectedHost,
@@ -1596,14 +1744,11 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
     { value: 'workspace', label: '按工作区分组' },
     { value: 'agent', label: '按 Agent 分组' }
   ]
-  const completedGroups =
-    groupMode === 'run'
-      ? effective.stats.byRun
-      : groupMode === 'project'
-        ? effective.stats.byProject
-        : groupMode === 'workspace'
-          ? effective.stats.byWorkspace
-          : effective.stats.byAgent
+  const completedGroups = groupRunRows(completedRows, groupMode).map((group) => ({
+    key: group.key,
+    label: group.name,
+    count: group.rows.length
+  }))
   const completedByKey = new Map(completedGroups.map((group) => [group.key, group.count]))
   const snapshotDoctor = data.doctor
   const snapshotScan = data.scan
@@ -1613,6 +1758,9 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   const doctorWarnings = doctor?.warnings || snapshotDoctor?.warnings || []
   const scanItems = scan?.summary.items || []
   const runWarnings = effective.warnings
+  const shownTasks = effective.runs.reduce((sum, run) => sum + run.tasks.length, 0)
+  const shownMessages = effective.runs.reduce((sum, run) => sum + run.messages.length, 0)
+  const shownWorkers = effective.runs.reduce((sum, run) => sum + run.workers.length, 0)
 
   return (
     <Stack gap="sm">
@@ -1823,11 +1971,17 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
       </Collapsible>
 
       {effective.cache?.truncated ? (
-        <Callout tone="warning" title="缓存已裁剪">
+        <Callout tone="warning" title="缓存已裁剪（已优先保留待处理项）">
           <Text size="xs">
-            显示最近 {effective.runs.length} 个 Run（优先当前范围/展开项）；省略 {effective.cache.omittedRuns} 个 Run、
-            {effective.cache.omittedTasks} 个任务、{effective.cache.omittedMessages} 条消息、
-            {effective.cache.omittedWorkers} 个执行记录、{effective.cache.omittedWorkspaces} 个工作区。
+            显示 {effective.runs.length} / 共{' '}
+            {effective.runs.length + (effective.cache.omittedRuns ?? 0)} 个 Run、
+            {shownTasks} / 共 {shownTasks + (effective.cache.omittedTasks ?? 0)} 个任务、
+            {shownMessages} / 共 {shownMessages + (effective.cache.omittedMessages ?? 0)} 条消息、
+            {shownWorkers} / 共 {shownWorkers + (effective.cache.omittedWorkers ?? 0)} 个执行记录
+            {effective.cache.omittedWorkspaces
+              ? `；另有 ${effective.cache.omittedWorkspaces} 个工作区已省略`
+              : ''}
+            。
           </Text>
         </Callout>
       ) : null}

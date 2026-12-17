@@ -133,7 +133,8 @@ describe('Run board cache preview', () => {
     const preview = cachePreview(huge, ['run_55', 'run_42'])
     assert.ok(bytes(preview) <= CACHE_MAX_BYTES)
     assert.equal(preview.cache?.truncated, true)
-    assert.ok(preview.runs.length > 0 && preview.runs.length < huge.runs.length)
+    assert.ok(preview.runs.length > 0)
+    assert.ok((preview.cache?.omittedTasks ?? 0) > 0)
     assert.equal(preview.cache?.omittedRuns, huge.runs.length - preview.runs.length)
     const originalTasks = huge.runs.reduce((sum, run) => sum + run.tasks.length, 0)
     const previewTasks = preview.runs.reduce((sum, run) => sum + run.tasks.length, 0)
@@ -141,10 +142,20 @@ describe('Run board cache preview', () => {
     const originalMessages = huge.runs.reduce((sum, run) => sum + run.messages.length, 0)
     const previewMessages = preview.runs.reduce((sum, run) => sum + run.messages.length, 0)
     assert.equal(preview.cache?.omittedMessages, originalMessages - previewMessages)
-    // Stats and aggregated completed groups are preserved even when run details are trimmed.
-    assert.equal(preview.stats.completedTasks, 12)
-    assert.deepEqual(preview.stats.byProject, huge.stats.byProject)
-    assert.deepEqual(preview.stats.byRun, huge.stats.byRun)
+    const retainedTasks = preview.runs.flatMap((run) => run.tasks)
+    const retainedMessages = preview.runs.flatMap((run) => run.messages)
+    assert.equal(preview.stats.totalRuns, preview.runs.length)
+    assert.equal(preview.stats.totalTasks, retainedTasks.length)
+    assert.equal(
+      preview.stats.activeTasks,
+      retainedTasks.filter((task) => ['pending', 'ready', 'dispatched'].includes(task.status)).length
+    )
+    assert.equal(
+      preview.stats.blockedTasks,
+      retainedTasks.filter((task) => task.status === 'blocked').length
+    )
+    assert.equal(preview.stats.completedTasks, 0)
+    assert.equal(preview.stats.actionableMessages, retainedMessages.length)
   })
 
   test('prioritizes requested Runs (current scope / expanded items) before newest order', () => {
@@ -154,6 +165,172 @@ describe('Run board cache preview', () => {
     assert.deepEqual(
       preview.runs.slice(0, 2).map((run) => run.runId).sort(),
       ['run_5', 'run_70']
+    )
+  })
+
+  test('keeps every actionable task and message across all Runs beside a 500+ task completed Run', () => {
+    const now = Date.now()
+    const recent = new Date(now - 5 * 60 * 1000).toISOString()
+    const base = emptyRunBoardSnapshot(now)
+    const hugeRunId = 'run_7a0d06c4c1d0'
+    const hugeRun: RunView = {
+      ...makeRun(99, 0, 0),
+      runId: hugeRunId,
+      name: '超大已完成 Run',
+      tasks: Array.from({ length: 560 }, (_, index) => ({
+        ...makeTask(hugeRunId, index),
+        id: `bulk_${index}`,
+        runId: hugeRunId,
+        title: `已完成任务 ${index} ${'长标题'.repeat(20)}`,
+        status: 'completed',
+        result: '完成结果'.repeat(120),
+        resultTitle: '完成结果摘要'.repeat(20),
+        blockedQuestion: undefined,
+        updatedAt: recent
+      })),
+      workers: [],
+      messages: [],
+      updatedAt: recent
+    }
+    const runs: RunView[] = [hugeRun]
+    const actionableTaskIds = new Set<string>()
+    const actionableMessageIds = new Set<string>()
+    for (let index = 0; index < 5; index += 1) {
+      const runId = `run_action_${index}`
+      const run = makeRun(index, 0, 0)
+      run.runId = runId
+      run.name = `待处理 Run ${index}`
+      run.updatedAt = recent
+      const blockedId = `blocked_${index}`
+      const failedId = `failed_${index}`
+      const overdueId = `overdue_${index}`
+      run.tasks = [
+        {
+          ...makeTask(runId, 1),
+          id: blockedId,
+          runId,
+          status: 'blocked',
+          result: '问题：需要确认',
+          blockedQuestion: '问题：需要确认',
+          dispatchId: `ctx_blocked_${index}`,
+          updatedAt: recent
+        },
+        {
+          ...makeTask(runId, 2),
+          id: failedId,
+          runId,
+          status: 'failed',
+          result: '失败原因',
+          resultTitle: '失败原因',
+          dispatchId: `ctx_failed_${index}`,
+          updatedAt: recent
+        },
+        {
+          ...makeTask(runId, 3),
+          id: overdueId,
+          runId,
+          status: 'pending',
+          result: '复查：2020-01-01',
+          reviewDate: '2020-01-01',
+          dispatchId: `ctx_overdue_${index}`,
+          updatedAt: recent
+        }
+      ]
+      run.workers = [
+        {
+          ...makeRun(index, 0, 0).workers[0],
+          dispatchId: `ctx_blocked_${index}`,
+          taskId: blockedId,
+          terminal: `term_${index}`,
+          liveness: 'live',
+          state: 'in_progress'
+        }
+      ]
+      const messageId = `msg_action_${index}`
+      run.messages = [
+        {
+          ...makeRun(index, 1, 1).messages[0],
+          id: messageId,
+          from: `term_${index}`,
+          to: `run:${runId}`,
+          taskId: blockedId,
+          dispatchId: `ctx_blocked_${index}`,
+          createdAt: recent
+        }
+      ]
+      actionableTaskIds.add(blockedId)
+      actionableTaskIds.add(failedId)
+      actionableTaskIds.add(overdueId)
+      actionableMessageIds.add(messageId)
+      runs.push(run)
+    }
+    for (let index = 5; index < 10; index += 1) {
+      const runId = `run_extra_${index}`
+      const blockedId = `blocked_${index}`
+      const run = makeRun(index, 0, 0)
+      run.runId = runId
+      run.name = `额外待处理 Run ${index}`
+      run.updatedAt = recent
+      run.tasks = [
+        {
+          ...makeTask(runId, 1),
+          id: blockedId,
+          runId,
+          status: 'blocked',
+          result: '问题：额外确认',
+          blockedQuestion: '问题：额外确认',
+          updatedAt: recent
+        }
+      ]
+      run.workers = []
+      run.messages = []
+      actionableTaskIds.add(blockedId)
+      runs.push(run)
+    }
+    assert.equal(actionableTaskIds.size + actionableMessageIds.size, 25)
+    const snapshot: RunBoardSnapshot = {
+      ...base,
+      runs,
+      workspaces: Array.from({ length: 10 }, (_, index) => ({
+        id: `ws_${index}`,
+        name: `工作区 ${index}`,
+        path: `/repo/${index}`,
+        project: 'project_0',
+        projectName: '项目 0',
+        host: 'local'
+      })),
+      projects: [{ id: 'project_0', name: '项目 0', host: 'local' }],
+      agents: [{ id: 'codex', name: 'Codex', host: 'local' }]
+    }
+    assert.ok(bytes(snapshot) > CACHE_MAX_BYTES)
+
+    const preview = cachePreview(snapshot, [hugeRunId])
+    assert.ok(bytes(preview) <= CACHE_MAX_BYTES)
+    assert.equal(preview.cache?.truncated, true)
+    assert.ok((preview.cache?.omittedTasks ?? 0) > 0)
+
+    const retainedTasks = preview.runs.flatMap((run) => run.tasks)
+    const retainedTaskIds = new Set(retainedTasks.map((task) => task.id))
+    const retainedMessageIds = new Set(preview.runs.flatMap((run) => run.messages.map((message) => message.id)))
+    for (const taskId of actionableTaskIds) assert.ok(retainedTaskIds.has(taskId), `missing task ${taskId}`)
+    for (const messageId of actionableMessageIds) {
+      assert.ok(retainedMessageIds.has(messageId), `missing message ${messageId}`)
+    }
+    assert.equal(preview.stats.totalRuns, preview.runs.length)
+    assert.equal(preview.stats.totalTasks, retainedTasks.length)
+    assert.equal(preview.stats.blockedTasks, 10)
+    assert.equal(preview.stats.failedTasks, 5)
+    assert.equal(preview.stats.overduePendingTasks, 5)
+    assert.equal(preview.stats.actionableMessages, 5)
+    assert.equal(
+      preview.stats.completedTasks,
+      retainedTasks.filter((task) => task.status === 'completed').length
+    )
+    assert.equal(preview.cache?.omittedTasks, snapshot.runs.reduce((sum, run) => sum + run.tasks.length, 0) - retainedTasks.length)
+    assert.ok(
+      preview.runs
+        .filter((run) => run.runId.startsWith('run_action_'))
+        .every((run) => run.workers.some((worker) => worker.terminal.startsWith('term_')))
     )
   })
 

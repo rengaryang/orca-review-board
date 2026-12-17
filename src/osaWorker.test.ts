@@ -127,7 +127,14 @@ interface FakeHostRuns {
 
 function makeOsaCliForTest(
   hosts: Record<string, FakeHostRuns>,
-  options: { failEnv?: string; cliVersion?: string; runtimeVersion?: string } = {}
+  options: {
+    failEnv?: string
+    cliVersion?: string
+    runtimeVersion?: string
+    statusApp?: Record<string, unknown>
+    terminalSwitch?: Record<string, unknown>
+    worktreeActivate?: Record<string, unknown>
+  } = {}
 ): { cli: OsaCli; calls: string[][] } {
   const calls: string[][] = []
   const run: OsaRunJson = async (args) => {
@@ -185,9 +192,34 @@ function makeOsaCliForTest(
     if (command === 'terminal show') {
       return { ok: true, result: { terminal: { handle: argValue(args, '--terminal'), worktreeId: 'wt-1', agentIdentity: 'codex' } } }
     }
+    if (command === 'terminal switch') {
+      return {
+        ok: true,
+        result:
+          options.terminalSwitch ?? {
+            focus: { handle: argValue(args, '--terminal'), navigated: true }
+          }
+      }
+    }
+    if (command === 'worktree activate') {
+      return {
+        ok: true,
+        result:
+          options.worktreeActivate ?? {
+            worktreeId: argValue(args, '--worktree'),
+            hostWindow: 'requested'
+          }
+      }
+    }
     if (command === 'agent installed') return { ok: true, result: { agents: data.agents || [] } }
     if (command === 'status') {
-      return { ok: true, result: { runtime: { reachable: true, appVersion: options.runtimeVersion || '1.4.312' } } }
+      return {
+        ok: true,
+        result: {
+          ...(options.statusApp ? { app: options.statusApp } : {}),
+          runtime: { reachable: true, appVersion: options.runtimeVersion || '1.4.312' }
+        }
+      }
     }
     return { ok: false, error: `unexpected ${command}` }
   }
@@ -459,11 +491,168 @@ test('Run/ticket cards integrate with three-state review, detail, actions, scan 
   const doctor = await worker.request('runs.doctor', { force: true })
   assert.equal(doctor.cliVersion, '1.4.312')
   assert.equal(doctor.runtimeVersion, '1.4.312')
-  assert.equal(doctor.manifest.version, '0.2.3')
+  assert.equal(doctor.manifest.version, '0.2.4')
   assert.equal(doctor.manifest.compatible, true)
   assert.equal(doctor.contractOk, true)
   assert.equal(doctor.storage.schemaVersion, 1)
   assert.equal(doctor.storage.readOnly, false)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('cache trimming keeps top badges, Run stats, cards, status bar and scan aligned', async () => {
+  const now = Date.now()
+  const recentIso = new Date(now - 5 * 60 * 1000).toISOString()
+  const recentSql = recentIso.replace('T', ' ').slice(0, 19)
+  const hugeRunId = 'run_huge_cache'
+  const runs: Record<string, any>[] = [
+    {
+      id: hugeRunId,
+      objective: '超大已完成 Run',
+      coordinator_handle: 'orca_session_id:router_huge',
+      updated_at: recentSql
+    }
+  ]
+  const tasks: Record<string, Record<string, any>[]> = {
+    [hugeRunId]: Array.from({ length: 560 }, (_, index) => ({
+      id: `bulk_${index}`,
+      run_id: hugeRunId,
+      task_title: `已完成任务 ${index} ${'长标题'.repeat(20)}`,
+      status: 'completed',
+      deps: '[]',
+      result: '完成结果'.repeat(200),
+      dispatch_id: `ctx_bulk_${index}`,
+      updated_at: recentSql
+    }))
+  }
+  const workers: Record<string, Record<string, any>[]> = { [hugeRunId]: [] }
+  const messages: Record<string, any>[] = []
+
+  for (let index = 0; index < 5; index += 1) {
+    const runId = `run_action_${index}`
+    runs.push({
+      id: runId,
+      objective: `待处理 Run ${index}`,
+      coordinator_handle: `orca_session_id:router_action_${index}`,
+      updated_at: recentSql
+    })
+    tasks[runId] = [
+      {
+        id: `blocked_${index}`,
+        run_id: runId,
+        task_title: `阻塞任务 ${index}`,
+        status: 'blocked',
+        deps: '[]',
+        result: '{"body":"问题：请确认"}',
+        dispatch_id: `ctx_blocked_${index}`,
+        updated_at: recentSql
+      },
+      {
+        id: `failed_${index}`,
+        run_id: runId,
+        task_title: `失败任务 ${index}`,
+        status: 'failed',
+        deps: '[]',
+        result: 'boom',
+        dispatch_id: `ctx_failed_${index}`,
+        updated_at: recentSql
+      },
+      {
+        id: `overdue_${index}`,
+        run_id: runId,
+        task_title: `到期复查 ${index}`,
+        status: 'pending',
+        deps: '[]',
+        result: '{"body":"复查：2020-01-01"}',
+        dispatch_id: `ctx_overdue_${index}`,
+        updated_at: recentSql
+      }
+    ]
+    workers[runId] = []
+    messages.push({
+      id: `msg_action_${index}`,
+      run_id: runId,
+      from_handle: `structworker_action_${index}`,
+      to_handle: `run:${runId}`,
+      type: 'question',
+      subject: `待回复消息 ${index}`,
+      body: '需要你回复吗？',
+      payload: JSON.stringify({
+        taskId: `blocked_${index}`,
+        dispatchId: `ctx_blocked_${index}`
+      }),
+      read: 0,
+      delivered_at: recentSql,
+      created_at: recentSql
+    })
+  }
+  const hosts: Record<string, FakeHostRuns> = {
+    local: {
+      runs,
+      tasks,
+      workers,
+      messages,
+      worktrees: [
+        { id: 'wt-1', displayName: '前端改版', path: '/repo', projectId: 'project_1' }
+      ],
+      projects: [{ id: 'project_1', displayName: 'Acme' }],
+      agents: [{ id: 'codex', name: 'Codex', default: true }]
+    }
+  }
+  const cli = makeMockCli({
+    sessions: [],
+    discovery: { hosts: [LOCAL_HOST_INFO], warnings: [] }
+  })
+  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+
+  const snap = await worker.request('board.get', { refresh: true })
+  const runCards = snap.cards.filter(
+    (card) => card.source === 'task' || card.source === 'message' || card.source === 'run'
+  )
+  assert.equal(runCards.length, 20)
+  assert.equal(snap.counts.review, 20)
+  assert.equal(snap.runSummary?.todo, 20)
+  assert.equal(snap.runSummary?.urgent, 15)
+  assert.equal(snap.runSummary?.blockedTasks, 5)
+  assert.equal(snap.runSummary?.failedTasks, 5)
+  assert.equal(snap.runSummary?.overduePendingTasks, 5)
+  assert.equal(snap.runSummary?.unansweredMessages, 5)
+  assert.equal(snap.runSummary?.truncated, true)
+  assert.ok((snap.runSummary?.omittedTasks ?? 0) > 0)
+
+  const listed = await worker.request('runs.list', {})
+  const rows = buildRunRows(listed, Date.now())
+  assert.equal(rows.filter((row) => row.section === 'attention').length, 20)
+  assert.equal(
+    rows.filter((row) => row.section !== 'history' && row.ticketStatus === 'blocked').length,
+    5
+  )
+  assert.equal(
+    rows.filter((row) => row.section !== 'history' && row.ticketStatus === 'failed').length,
+    5
+  )
+  assert.equal(
+    rows.filter((row) => row.section !== 'history' && row.ticketStatus === 'overdue-pending').length,
+    5
+  )
+  assert.equal(listed.stats.totalRuns, listed.runs.length)
+  assert.equal(listed.stats.totalTasks, listed.runs.reduce((sum, run) => sum + run.tasks.length, 0))
+  assert.equal(listed.stats.blockedTasks, snap.runSummary?.blockedTasks)
+  assert.equal(listed.stats.failedTasks, snap.runSummary?.failedTasks)
+  assert.equal(listed.stats.overduePendingTasks, snap.runSummary?.overduePendingTasks)
+  assert.equal(listed.stats.actionableMessages, snap.runSummary?.unansweredMessages)
+  assert.equal(listed.cache?.truncated, true)
+
+  const scan = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scan.summary.blocked, 5)
+  assert.equal(scan.summary.failed, 5)
+  assert.equal(scan.summary.overduePending, 5)
+  assert.equal(scan.summary.unanswered, 5)
+  assert.equal(scan.summary.total, 20)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
@@ -908,7 +1097,9 @@ test('openRunSelection explains released execution windows and headless remote h
     }
   }
   const cli = makeMockCli({ sessions: [], discovery: { hosts: [cndevHost], warnings: [] } })
-  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  const { cli: osaCli, calls: osaCalls } = makeOsaCliForTest(hosts, {
+    statusApp: { running: false, pid: null, desktopWindowStatus: 'blocked' }
+  })
   workerModule.__setCliAdapterForTests(cli)
   workerModule.__setOsaCliForTests(osaCli)
   const worker = await mountWorker(workerModule, { host: mockHost() })
@@ -933,6 +1124,173 @@ test('openRunSelection explains released execution windows and headless remote h
   assert.equal(headless.ok, false)
   assert.match(headless.message || '', /headless/)
   assert.match(headless.message || '', /无法跳转/)
+  assert.ok(
+    osaCalls.some(
+      (args) => commandOf(args) === 'status' && argValue(args, '--environment') === 'cndev'
+    )
+  )
+  assert.equal(osaCalls.some((args) => commandOf(args) === 'terminal switch'), false)
+  assert.equal(osaCalls.some((args) => commandOf(args) === 'worktree activate'), false)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('remote headless host returns an honest explanation instead of a false switched success', async () => {
+  const cndevHost: BoardHost = {
+    key: 'cndev',
+    name: 'cndev',
+    kind: 'remote',
+    id: 'env-cndev',
+    sshTarget: 'cndev-ssh',
+    sshConnected: true
+  }
+  const recentIso = new Date(Date.now() - 2 * 60 * 1000).toISOString()
+  const hosts: Record<string, FakeHostRuns> = {
+    cndev: {
+      runs: [
+        {
+          id: 'run_live',
+          objective: '远端执行中任务',
+          coordinator_handle: 'orca_session_id:router_remote',
+          updated_at: recentIso
+        }
+      ],
+      tasks: {
+        run_live: [
+          {
+            id: 'task_live',
+            run_id: 'run_live',
+            task_title: '执行中任务',
+            status: 'dispatched',
+            deps: '[]',
+            result: '',
+            dispatch_id: 'ctx_live',
+            updated_at: recentIso
+          }
+        ]
+      },
+      workers: {
+        run_live: [
+          {
+            dispatchId: 'ctx_live',
+            taskId: 'task_live',
+            projection: {
+              outcome: 'running',
+              liveness: { verdict: 'live' },
+              stage: { activity: 'working' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-live' }
+            },
+            agentTerminalHandle: 'term_live',
+            terminalState: 'active'
+          }
+        ]
+      },
+      messages: []
+    }
+  }
+  const cli = makeMockCli({ sessions: [], discovery: { hosts: [cndevHost], warnings: [] } })
+  const { cli: osaCli, calls: osaCalls } = makeOsaCliForTest(hosts, {
+    statusApp: { running: false, pid: null, desktopWindowStatus: 'blocked' }
+  })
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+
+  const opened = await worker.request('runs.action', {
+    host: 'cndev',
+    runId: 'run_live',
+    taskId: 'task_live',
+    kind: 'open'
+  })
+  assert.equal(opened.ok, false)
+  assert.match(opened.message || '', /headless/)
+  assert.match(opened.message || '', /没有可显示在本机/)
+  assert.match(opened.message || '', /无法跳转/)
+  assert.equal(/已切换/.test(opened.message || ''), false)
+  assert.equal(osaCalls.some((args) => commandOf(args) === 'terminal switch'), false)
+  assert.equal(osaCalls.some((args) => commandOf(args) === 'worktree activate'), false)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('remote desktop open respects unconfirmed terminal switch and missing host window results', async () => {
+  const cndevHost: BoardHost = {
+    key: 'cndev',
+    name: 'cndev',
+    kind: 'remote',
+    id: 'env-cndev',
+    sshTarget: 'cndev-ssh',
+    sshConnected: true
+  }
+  const recentIso = new Date(Date.now() - 2 * 60 * 1000).toISOString()
+  const hosts: Record<string, FakeHostRuns> = {
+    cndev: {
+      runs: [
+        {
+          id: 'run_live',
+          objective: '远端执行中任务',
+          coordinator_handle: 'orca_session_id:router_remote',
+          updated_at: recentIso
+        }
+      ],
+      tasks: {
+        run_live: [
+          {
+            id: 'task_live',
+            run_id: 'run_live',
+            task_title: '执行中任务',
+            status: 'dispatched',
+            deps: '[]',
+            result: '',
+            dispatch_id: 'ctx_live',
+            updated_at: recentIso
+          }
+        ]
+      },
+      workers: {
+        run_live: [
+          {
+            dispatchId: 'ctx_live',
+            taskId: 'task_live',
+            projection: {
+              outcome: 'running',
+              liveness: { verdict: 'live' },
+              stage: { activity: 'working' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-live' }
+            },
+            agentTerminalHandle: 'term_live',
+            terminalState: 'active'
+          }
+        ]
+      },
+      messages: []
+    }
+  }
+  const cli = makeMockCli({ sessions: [], discovery: { hosts: [cndevHost], warnings: [] } })
+  const { cli: osaCli, calls: osaCalls } = makeOsaCliForTest(hosts, {
+    statusApp: { running: true, pid: 123, desktopWindowStatus: 'available' },
+    terminalSwitch: { focus: { handle: 'term_live', navigated: false } },
+    worktreeActivate: { worktreeId: 'wt-live', hostWindow: 'none' }
+  })
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+
+  const opened = await worker.request('runs.action', {
+    host: 'cndev',
+    runId: 'run_live',
+    taskId: 'task_live',
+    kind: 'open'
+  })
+  assert.equal(opened.ok, false)
+  assert.equal(/已切换/.test(opened.message || ''), false)
+  assert.match(opened.message || '', /未能自动定位远端执行窗口或工作区/)
+  assert.ok(osaCalls.some((args) => commandOf(args) === 'terminal switch'))
+  assert.ok(osaCalls.some((args) => commandOf(args) === 'worktree activate'))
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()

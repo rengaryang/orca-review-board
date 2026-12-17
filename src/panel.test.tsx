@@ -1,5 +1,5 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import type { BoardSnapshot, ReviewCard } from './protocol'
+import type { ActionResult, BoardSnapshot, ReviewCard } from './protocol'
 import type {
   DoctorReport,
   RunBoardSnapshot,
@@ -8,7 +8,8 @@ import type {
   ScanResult
 } from './osaProtocol'
 import { emptyRunBoardSnapshot } from './osaProtocol'
-import { runMessageCardId, runTaskCardId } from './osaState'
+import { buildRunRows, runMessageCardId, runTaskCardId } from './osaState'
+import { cachePreview } from './osaCache'
 import * as panelModule from './panel'
 
 let panel: TestPanel | undefined
@@ -20,6 +21,15 @@ async function openRunSection(target: TestPanel): Promise<void> {
 
 async function openScanSection(target: TestPanel): Promise<void> {
   await target.toggle({ type: 'Collapsible', label: '队列巡检与 Doctor' })
+}
+
+async function waitUntil(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (check()) return
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error('timed out waiting for panel state')
 }
 
 function sampleSnapshot(showCompleted = false): BoardSnapshot {
@@ -796,6 +806,82 @@ function sampleConfirmRunSnapshot(): RunBoardSnapshot {
   }
 }
 
+function sampleLostRunSnapshot(): RunBoardSnapshot {
+  const now = Date.now()
+  const recent = new Date(now - 2 * 60 * 60 * 1000).toISOString()
+  const run: RunView = {
+    runId: 'run_lost_remote',
+    name: '旧 cndev Run',
+    objective: '旧的远端阻塞任务',
+    project: 'project_1',
+    projectName: 'Acme',
+    handle: 'orca_session_id:router_remote',
+    canReassess: true,
+    activeTaskCount: 0,
+    tasks: [
+      {
+        id: 't_lost',
+        runId: 'run_lost_remote',
+        title: '旧 cndev 工单',
+        status: 'blocked',
+        spec: '',
+        result: '问题：还要继续吗？',
+        resultTitle: '等待确认',
+        resultSource: 'worker_report',
+        dependencies: [],
+        updatedAt: recent,
+        dispatchId: 'ctx_lost',
+        assignee: '',
+        blockedQuestion: '问题：还要继续吗？'
+      }
+    ],
+    workers: [
+      {
+        dispatchId: 'ctx_lost',
+        taskId: 't_lost',
+        state: 'stopped',
+        liveness: 'exited',
+        activity: '',
+        agent: 'codex',
+        agentSource: '派发记录',
+        terminal: 'structworker_lost',
+        terminalState: 'released',
+        workspace: 'wt-lost',
+        hostId: 'cndev',
+        updatedAt: recent
+      }
+    ],
+    messages: [],
+    updatedAt: recent,
+    host: 'cndev',
+    hostName: 'cndev'
+  }
+  return {
+    ...emptyRunBoardSnapshot(now),
+    runs: [run],
+    workspaces: [
+      { id: 'wt-lost', name: '旧工作区', path: '/repo', project: 'project_1', projectName: 'Acme', host: 'cndev' }
+    ],
+    projects: [{ id: 'project_1', name: 'Acme', host: 'cndev' }],
+    agents: [{ id: 'codex', name: 'Codex', host: 'cndev' }],
+    stats: {
+      totalRuns: 1,
+      totalTasks: 1,
+      completedTasks: 0,
+      activeTasks: 0,
+      blockedTasks: 0,
+      failedTasks: 0,
+      overduePendingTasks: 0,
+      actionableMessages: 0,
+      noRouterRuns: 0,
+      byRun: [],
+      byProject: [],
+      byWorkspace: [],
+      byAgent: []
+    }
+  }
+}
+
 function sampleDoctorReport(): DoctorReport {
   return {
     ok: true,
@@ -965,7 +1051,8 @@ test('shows Run/工单 in a secondary collapsible section with cache, grouping, 
   await openScanSection(panel)
   assert.ok(panel.find({ text: /控制面正常/ }))
   assert.ok(panel.find({ text: /缓存已裁剪/ }))
-  assert.ok(panel.find({ text: /省略 2 个 Run/ }))
+  assert.ok(panel.find({ text: /显示 1 \/ 共 3 个 Run/ }))
+  assert.ok(panel.find({ text: /另有 1 个工作区已省略/ }))
   assert.ok(panel.find({ text: /已完成统计：\s*1\s*项/ }))
   assert.ok(panel.find({ text: /合并登录修复/ }))
   assert.ok(panel.find({ text: /登录修复/ }))
@@ -1305,6 +1392,383 @@ test('opens Run detail, paginates worker history and replies to a message', asyn
   assert.equal(replyCall.runId, 'run_1')
   assert.equal(replyCall.messageId, 'msg_1')
   assert.equal(replyCall.text, '可以合并')
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('lost remote Run row shows open feedback inline and in the expanded detail', async () => {
+  const snap = sampleSnapshot(false)
+  snap.cards = []
+  snap.counts = { review: 0, working: 0, done: 0 }
+  const actionCalls: Record<string, unknown>[] = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => sampleLostRunSnapshot(),
+      'runs.doctor': () => sampleDoctorReport(),
+      'runs.detail': () =>
+        sampleDetail({
+          host: 'cndev',
+          runId: 'run_lost_remote',
+          taskId: 't_lost',
+          dispatchId: 'ctx_lost'
+        }),
+      'runs.action': (input: unknown) => {
+        actionCalls.push(input as Record<string, unknown>)
+        return {
+          ok: false,
+          message: '执行窗口已结束/已释放，无法跳转到原窗口；可查看详情或在 Run / 工单中确认完成'
+        }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await openRunSection(panel)
+  await panel.press({ role: 'button', text: /显示历史/ })
+
+  const openButton = panel.find({ role: 'button', text: '打开' })
+  assert.ok(openButton)
+  assert.match(String(openButton.props.tooltip || ''), /执行窗口已结束\/已释放/)
+
+  const detailButtons = panel.findAll({ role: 'button', text: '详情' })
+  assert.ok(detailButtons.length > 0)
+  await panel.press(detailButtons[0])
+  assert.ok(panel.find({ text: /完整 spec 内容/ }))
+
+  await panel.press(openButton)
+  assert.equal(actionCalls[0].kind, 'open')
+  assert.equal(actionCalls[0].host, 'cndev')
+  assert.ok(panel.findAll({ text: /执行窗口已结束\/已释放/ }).length >= 3)
+
+  await panel.press({ label: '关闭提示' })
+  assert.ok(
+    panel.findAll({ text: /执行窗口已结束\/已释放/ }).length >= 2,
+    'feedback should remain in the row and detail after the top notice is dismissed'
+  )
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('Run action busy keys disable the matching button and show success/failure inline and in detail', async () => {
+  const snap = sampleSnapshot(false)
+  snap.cards = []
+  snap.counts = { review: 0, working: 0, done: 0 }
+  let resolveOpen!: (value: ActionResult) => void
+  const pendingOpen = new Promise<ActionResult>((resolve) => {
+    resolveOpen = resolve
+  })
+  const actionCalls: Record<string, unknown>[] = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => sampleRunSnapshot(),
+      'runs.doctor': () => sampleDoctorReport(),
+      'runs.detail': () => sampleDetail(),
+      'runs.action': (input: unknown): ActionResult | Promise<ActionResult> => {
+        actionCalls.push(input as Record<string, unknown>)
+        const kind = (input as { kind?: string }).kind
+        if (kind === 'open') return pendingOpen
+        if (kind === 'reassess') {
+          return { ok: false, message: '请求 Router 重新判断失败：Router 无响应' }
+        }
+        return { ok: true }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await openRunSection(panel)
+  const detailButtons = panel.findAll({ role: 'button', text: '详情' })
+  await panel.press(detailButtons[0])
+  assert.ok(panel.find({ text: /完整 spec 内容/ }))
+
+  const openButtons = panel.findAll({ role: 'button', text: '打开' })
+  assert.ok(openButtons.length >= 2)
+  const openPress = panel.press(openButtons[0])
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /打开中…/ })))
+  const busyOpen = panel.find({ role: 'button', text: /打开中…/ })
+  assert.equal(busyOpen?.props.disabled, true)
+  assert.ok(panel.findAll({ text: /打开中…/ }).length >= 2)
+
+  resolveOpen({ ok: true, message: '已打开执行者窗口或工作区' })
+  await openPress
+  assert.ok(panel.findAll({ text: /已打开执行者窗口或工作区/ }).length >= 3)
+  await panel.press({ label: '关闭提示' })
+  assert.ok(panel.findAll({ text: /已打开执行者窗口或工作区/ }).length >= 2)
+  assert.ok(panel.find({ role: 'button', text: '打开' }))
+
+  await panel.press({ role: 'button', text: '交给 Router 重新判断' })
+  assert.equal(actionCalls.some((call) => call.kind === 'reassess'), true)
+  assert.ok(panel.findAll({ text: /Router 无响应/ }).length >= 3)
+  await panel.press({ label: '关闭提示' })
+  assert.ok(panel.findAll({ text: /Router 无响应/ }).length >= 2)
+  assert.equal(panel.find({ text: /已打开执行者窗口或工作区/ }), null)
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('Run reply action shows matching busy state and inline failure/success feedback', async () => {
+  const snap = sampleSnapshot(false)
+  snap.cards = []
+  snap.counts = { review: 0, working: 0, done: 0 }
+  let resolveReply!: (value: ActionResult) => void
+  let replyCalls = 0
+  const pendingReply = new Promise<ActionResult>((resolve) => {
+    resolveReply = resolve
+  })
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => sampleRunSnapshot(),
+      'runs.doctor': () => sampleDoctorReport(),
+      'runs.detail': () => sampleDetail(),
+      'runs.action': (input: unknown): ActionResult | Promise<ActionResult> => {
+        const kind = (input as { kind?: string }).kind
+        if (kind !== 'reply') return { ok: true }
+        replyCalls += 1
+        if (replyCalls === 1) return pendingReply
+        return { ok: true, message: '已回复消息，卡片已归档' }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await openRunSection(panel)
+  const detailButtons = panel.findAll({ role: 'button', text: '详情' })
+  assert.equal(detailButtons.length, 2)
+  await panel.press(detailButtons[1])
+  assert.ok(panel.find({ text: /完整 spec 内容/ }))
+
+  const replyButtons = panel.findAll({ role: 'button', text: '回复' })
+  assert.ok(replyButtons.length > 0)
+  await panel.press(replyButtons[replyButtons.length - 1])
+  await panel.type({ label: '回复消息' }, '可以合并')
+
+  const sendPress = panel.press({ role: 'button', text: '发送' })
+  await waitUntil(() => Boolean(panel!.find({ role: 'button', text: /发送中…/ })))
+  const busySend = panel.find({ role: 'button', text: /发送中…/ })
+  assert.equal(busySend?.props.disabled, true)
+  assert.ok(panel.findAll({ text: /发送中…/ }).length >= 2)
+
+  resolveReply({ ok: false, message: '回复消息失败：消息已失效' })
+  await sendPress
+  assert.ok(panel.findAll({ text: /回复消息失败：消息已失效/ }).length >= 3)
+  await panel.press({ label: '关闭提示' })
+  assert.ok(panel.findAll({ text: /回复消息失败：消息已失效/ }).length >= 2)
+
+  await panel.press({ role: 'button', text: '发送' })
+  assert.ok(panel.findAll({ text: /已回复消息，卡片已归档/ }).length >= 3)
+  await panel.press({ label: '关闭提示' })
+  assert.ok(panel.findAll({ text: /已回复消息，卡片已归档/ }).length >= 2)
+  assert.equal(panel.find({ text: /回复消息失败：消息已失效/ }), null)
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('Run / 工单 badges and cache banner match the previewed rows after cache trimming', async () => {
+  const now = Date.now()
+  const recent = new Date(now - 5 * 60 * 1000).toISOString()
+  const hugeRunId = 'run_huge_completed'
+  const hugeRun: RunView = {
+    runId: hugeRunId,
+    name: '超大已完成 Run',
+    objective: '大量已完成任务',
+    project: 'project_1',
+    projectName: 'Acme',
+    handle: 'orca_session_id:router_huge',
+    canReassess: true,
+    activeTaskCount: 0,
+    tasks: Array.from({ length: 560 }, (_, index) => ({
+      id: `bulk_${index}`,
+      runId: hugeRunId,
+      title: `已完成任务 ${index} ${'长标题'.repeat(20)}`,
+      status: 'completed',
+      spec: 'A'.repeat(400),
+      result: 'B'.repeat(1200),
+      resultTitle: '完成摘要'.repeat(30),
+      resultSource: 'worker_report',
+      dependencies: [],
+      updatedAt: recent,
+      dispatchId: `ctx_bulk_${index}`,
+      assignee: ''
+    })),
+    workers: [],
+    messages: [],
+    updatedAt: recent,
+    host: 'local',
+    hostName: '本机'
+  }
+  const actionRun: RunView = {
+    runId: 'run_actions',
+    name: '待处理 Run',
+    objective: '待处理任务与消息',
+    project: 'project_1',
+    projectName: 'Acme',
+    handle: 'orca_session_id:router_actions',
+    canReassess: true,
+    activeTaskCount: 2,
+    tasks: [
+      {
+        id: 't_blocked',
+        runId: 'run_actions',
+        title: '阻塞任务',
+        status: 'blocked',
+        spec: '',
+        result: '问题：确认吗？',
+        resultTitle: '等待确认',
+        resultSource: '',
+        dependencies: [],
+        updatedAt: recent,
+        dispatchId: 'ctx_b',
+        assignee: '',
+        blockedQuestion: '问题：确认吗？'
+      },
+      {
+        id: 't_failed',
+        runId: 'run_actions',
+        title: '失败任务',
+        status: 'failed',
+        spec: '',
+        result: 'boom',
+        resultTitle: 'boom',
+        resultSource: '',
+        dependencies: [],
+        updatedAt: recent,
+        dispatchId: 'ctx_f',
+        assignee: ''
+      },
+      {
+        id: 't_overdue',
+        runId: 'run_actions',
+        title: '到期复查任务',
+        status: 'pending',
+        spec: '',
+        result: '复查：2020-01-01',
+        resultTitle: '',
+        resultSource: '',
+        dependencies: [],
+        updatedAt: recent,
+        dispatchId: 'ctx_o',
+        assignee: '',
+        reviewDate: '2020-01-01'
+      },
+      {
+        id: 't_active',
+        runId: 'run_actions',
+        title: '进行中任务',
+        status: 'dispatched',
+        spec: '',
+        result: '正在执行',
+        resultTitle: '',
+        resultSource: '',
+        dependencies: [],
+        updatedAt: recent,
+        dispatchId: 'ctx_a',
+        assignee: ''
+      }
+    ],
+    workers: [
+      {
+        dispatchId: 'ctx_a',
+        taskId: 't_active',
+        state: 'in_progress',
+        liveness: 'live',
+        activity: 'working',
+        agent: 'codex',
+        agentSource: '',
+        terminal: 'term_a',
+        terminalState: 'active',
+        workspace: 'wt-1',
+        hostId: 'local',
+        updatedAt: ''
+      }
+    ],
+    messages: [
+      {
+        id: 'msg_pending',
+        from: 'structworker_b',
+        to: 'run:run_actions',
+        subject: '待回复消息',
+        body: '需要回复吗？',
+        type: 'question',
+        createdAt: recent,
+        unread: true,
+        deliveredAt: recent,
+        delivered: true,
+        taskId: 't_blocked',
+        dispatchId: 'ctx_b',
+        threadId: '',
+        replied: false,
+        source: '',
+        systemReceipt: false
+      }
+    ],
+    updatedAt: recent,
+    host: 'local',
+    hostName: '本机'
+  }
+  const rawSnapshot: RunBoardSnapshot = {
+    ...emptyRunBoardSnapshot(now),
+    runs: [hugeRun, actionRun],
+    workspaces: [
+      { id: 'wt-1', name: '前端改版', path: '/repo', project: 'project_1', projectName: 'Acme', host: 'local' }
+    ],
+    projects: [{ id: 'project_1', name: 'Acme', host: 'local' }],
+    agents: [{ id: 'codex', name: 'Codex', host: 'local' }]
+  }
+  const preview = cachePreview(rawSnapshot, [hugeRunId])
+  assert.equal(preview.cache?.truncated, true)
+  assert.ok((preview.cache?.omittedTasks ?? 0) > 0)
+  const previewRows = buildRunRows(preview, Date.now())
+  const expectedAttention = previewRows.filter((row) => row.section === 'attention').length
+  const expectedBlocked = previewRows.filter(
+    (row) => row.section !== 'history' && row.ticketStatus === 'blocked'
+  ).length
+  const expectedFailed = previewRows.filter(
+    (row) => row.section !== 'history' && row.ticketStatus === 'failed'
+  ).length
+  const expectedOverdue = previewRows.filter(
+    (row) => row.section !== 'history' && row.ticketStatus === 'overdue-pending'
+  ).length
+  const expectedCompleted = previewRows.filter((row) => row.ticketStatus === 'completed').length
+  assert.equal(preview.stats.blockedTasks, expectedBlocked)
+  assert.equal(preview.stats.failedTasks, expectedFailed)
+  assert.equal(preview.stats.overduePendingTasks, expectedOverdue)
+  assert.equal(preview.stats.totalRuns, preview.runs.length)
+
+  const snap = sampleSnapshot(false)
+  snap.cards = []
+  snap.counts = { review: 0, working: 0, done: 0 }
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => preview,
+      'runs.doctor': () => sampleDoctorReport()
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await openRunSection(panel)
+
+  assert.ok(panel.find({ role: 'button', text: `待处理 ${expectedAttention}` }))
+  assert.ok(panel.find({ role: 'button', text: `阻塞 ${expectedBlocked}` }))
+  assert.ok(panel.find({ role: 'button', text: `失败 ${expectedFailed}` }))
+  assert.ok(panel.find({ role: 'button', text: `到期复查 ${expectedOverdue}` }))
+  assert.ok(panel.find({ role: 'button', text: `已完成 ${expectedCompleted}` }))
+  assert.ok(panel.find({ role: 'button', text: `Run ${preview.runs.length}` }))
+  assert.ok(
+    panel.find({
+      text: new RegExp(
+        `显示 ${preview.runs.length} / 共 ${preview.runs.length + (preview.cache?.omittedRuns ?? 0)} 个 Run、\\s*\\d+ / 共 \\d+ 个任务`
+      )
+    })
+  )
+  assert.ok(panel.find({ text: /缓存已裁剪（已优先保留待处理项）/ }))
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
