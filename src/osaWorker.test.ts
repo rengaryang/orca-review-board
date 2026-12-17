@@ -458,11 +458,258 @@ test('Run/ticket cards integrate with three-state review, detail, actions, scan 
   const doctor = await worker.request('runs.doctor', { force: true })
   assert.equal(doctor.cliVersion, '1.4.312')
   assert.equal(doctor.runtimeVersion, '1.4.312')
-  assert.equal(doctor.manifest.version, '0.2.1')
+  assert.equal(doctor.manifest.version, '0.2.2')
   assert.equal(doctor.manifest.compatible, true)
   assert.equal(doctor.contractOk, true)
   assert.equal(doctor.storage.schemaVersion, 1)
   assert.equal(doctor.storage.readOnly, false)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('stale blocked remote ticket is auto-archived, excluded from urgent/status/scan, and cleaned idempotently', async () => {
+  const cndevHost: BoardHost = {
+    key: 'cndev',
+    name: 'cndev',
+    kind: 'remote',
+    id: 'env-cndev',
+    sshTarget: 'cndev-ssh',
+    sshConnected: true
+  }
+  const now = Date.now()
+  const oldIso = new Date(now - (2 * 24 + 18) * 60 * 60 * 1000).toISOString()
+  const releasedIso = new Date(now - (2 * 24 + 17) * 60 * 60 * 1000).toISOString()
+  const recentIso = new Date(now - 5 * 60 * 1000).toISOString()
+  const hosts: Record<string, FakeHostRuns> = {
+    local: {
+      runs: [
+        {
+          id: 'run_active',
+          objective: '本地活跃任务',
+          coordinator_handle: 'orca_session_id:router_local',
+          updated_at: recentIso
+        }
+      ],
+      tasks: {
+        run_active: [
+          {
+            id: 'task_active',
+            run_id: 'run_active',
+            task_title: '本地活跃阻塞',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：仍然活跃？"}',
+            dispatch_id: 'ctx_active',
+            updated_at: recentIso
+          }
+        ]
+      },
+      workers: {
+        run_active: [
+          {
+            dispatchId: 'ctx_active',
+            taskId: 'task_active',
+            projection: {
+              outcome: 'in_progress',
+              liveness: { verdict: 'live' },
+              stage: { activity: 'working' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-1' }
+            }
+          }
+        ]
+      },
+      messages: [],
+      worktrees: [{ id: 'wt-1', displayName: '前端改版', path: '/repo', projectId: 'project_1' }],
+      projects: [{ id: 'project_1', displayName: 'Acme' }]
+    },
+    cndev: {
+      runs: [
+        {
+          id: 'run_9058f29a5685',
+          objective: '只读分析 hyctl 仓库 vedb_v2.6.0 代码',
+          coordinator_handle: 'orca_session_id:router_remote',
+          updated_at: oldIso
+        }
+      ],
+      tasks: {
+        run_9058f29a5685: [
+          {
+            id: 'task_aa838ecafca2',
+            run_id: 'run_9058f29a5685',
+            task_title: '只读分析 hyctl 仓库',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：下发 hyctl 安装包失败？"}',
+            dispatch_id: 'ctx_48e7d269a054',
+            updated_at: oldIso
+          }
+        ]
+      },
+      workers: {
+        run_9058f29a5685: [
+          {
+            dispatchId: 'ctx_48e7d269a054',
+            taskId: 'task_aa838ecafca2',
+            projection: {
+              outcome: 'stopped',
+              liveness: { verdict: 'exited' },
+              stage: { activity: '' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-lost' }
+            },
+            agentTerminalHandle: 'structworker_8493a570',
+            terminalState: 'released',
+            resource: { releaseCompletedAt: releasedIso }
+          }
+        ]
+      },
+      messages: []
+    }
+  }
+  const cli = makeMockCli({ sessions: [], discovery: { hosts: [LOCAL_HOST_INFO, cndevHost], warnings: [] } })
+  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const host = mockHost({ results: { 'workspace.readContext': { workspaceId: 'wt-1', branch: '', displayName: '前端改版', terminals: [] } } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.cards.some((card) => card.taskId === 'task_aa838ecafca2'), false)
+  assert.equal(snap.cards.some((card) => card.taskId === 'task_active'), true)
+  assert.equal(snap.counts.review, 1)
+  assert.equal(snap.runSummary?.urgent, 1)
+  assert.equal(snap.runSummary?.blockedTasks, 1)
+  const statusCalls = host.callsOf('statusBar.update')
+  const lastStatus = statusCalls[statusCalls.length - 1]
+  assert.ok(JSON.stringify(lastStatus).includes('待办 1'))
+  assert.ok(JSON.stringify(lastStatus).includes('紧急 1'))
+
+  const scanBefore = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scanBefore.summary.blocked, 1)
+  assert.equal(scanBefore.summary.items.some((item) => item.taskId === 'task_aa838ecafca2'), false)
+  assert.equal(scanBefore.summary.items.some((item) => item.taskId === 'task_active'), true)
+
+  const firstClean = await worker.request('runs.clean', {})
+  assert.equal(firstClean.ok, true)
+  assert.equal(firstClean.cleaned, 1)
+  assert.equal(firstClean.message, '已清理 1 项')
+  assert.equal(firstClean.snapshot?.cards.some((card) => card.taskId === 'task_aa838ecafca2'), false)
+  assert.equal(firstClean.snapshot?.cards.some((card) => card.taskId === 'task_active'), true)
+  assert.equal(firstClean.snapshot?.runSummary?.urgent, 1)
+
+  const scanAfter = await worker.request('runs.scan', { reason: 'manual', force: true })
+  assert.equal(scanAfter.summary.blocked, 1)
+  assert.equal(scanAfter.summary.items.some((item) => item.taskId === 'task_aa838ecafca2'), false)
+
+  const secondClean = await worker.request('runs.clean', {})
+  assert.equal(secondClean.ok, true)
+  assert.equal(secondClean.cleaned, 0)
+  assert.equal(secondClean.message, '没有可清理的项')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('openRunSelection explains released execution windows and headless remote hosts', async () => {
+  const cndevHost: BoardHost = {
+    key: 'cndev',
+    name: 'cndev',
+    kind: 'remote',
+    id: 'env-cndev',
+    sshTarget: 'cndev-ssh',
+    sshConnected: true
+  }
+  const oldIso = new Date(Date.now() - (2 * 24 + 18) * 60 * 60 * 1000).toISOString()
+  const hosts: Record<string, FakeHostRuns> = {
+    cndev: {
+      runs: [
+        {
+          id: 'run_lost',
+          objective: '远端已释放任务',
+          coordinator_handle: 'orca_session_id:router_remote',
+          updated_at: oldIso
+        },
+        {
+          id: 'run_headless',
+          objective: '远端无窗口任务',
+          coordinator_handle: null,
+          updated_at: oldIso
+        }
+      ],
+      tasks: {
+        run_lost: [
+          {
+            id: 'task_lost',
+            run_id: 'run_lost',
+            task_title: '已释放任务',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：已释放"}',
+            dispatch_id: 'ctx_lost',
+            updated_at: oldIso
+          }
+        ],
+        run_headless: [
+          {
+            id: 'task_headless',
+            run_id: 'run_headless',
+            task_title: '无窗口任务',
+            status: 'blocked',
+            deps: '[]',
+            result: '{"body":"问题：无窗口"}',
+            updated_at: oldIso
+          }
+        ]
+      },
+      workers: {
+        run_lost: [
+          {
+            dispatchId: 'ctx_lost',
+            taskId: 'task_lost',
+            projection: {
+              outcome: 'stopped',
+              liveness: { verdict: 'exited' },
+              stage: { activity: '' },
+              provider: { id: 'codex' },
+              workspace: { id: 'wt-lost' }
+            },
+            agentTerminalHandle: 'structworker_lost',
+            terminalState: 'released'
+          }
+        ],
+        run_headless: []
+      },
+      messages: []
+    }
+  }
+  const cli = makeMockCli({ sessions: [], discovery: { hosts: [cndevHost], warnings: [] } })
+  const { cli: osaCli } = makeOsaCliForTest(hosts)
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setOsaCliForTests(osaCli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+
+  const released = await worker.request('runs.action', {
+    host: 'cndev',
+    runId: 'run_lost',
+    taskId: 'task_lost',
+    kind: 'open'
+  })
+  assert.equal(released.ok, false)
+  assert.match(released.message || '', /执行窗口已结束\/已释放/)
+  assert.match(released.message || '', /无法跳转到原窗口/)
+  assert.match(released.message || '', /确认完成/)
+
+  const headless = await worker.request('runs.action', {
+    host: 'cndev',
+    runId: 'run_headless',
+    taskId: 'task_headless',
+    kind: 'open'
+  })
+  assert.equal(headless.ok, false)
+  assert.match(headless.message || '', /headless/)
+  assert.match(headless.message || '', /无法跳转/)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()

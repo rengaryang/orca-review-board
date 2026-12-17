@@ -10,6 +10,7 @@ import {
   ACTIVE_TASK_STATUSES,
   COMPLETED_TASK_STATUSES,
   RUN_HISTORY_MAX_AGE_MS,
+  RUN_LOST_GRACE_MS,
   blockedQuestion,
   emptyRunStats,
   isOverduePending,
@@ -17,6 +18,7 @@ import {
   localDateString,
   pendingReviewDate,
   taskHasTerminalStatus,
+  workerWindowEnded,
   type CompletedCountGroup,
   type MessageView,
   type PersistedRunStore,
@@ -229,7 +231,13 @@ function taskTicketState(task: TaskView, overdue: boolean): RunTicketState {
   return 'pending'
 }
 
-function taskPreview(task: TaskView, ticketState: RunTicketState, worker?: WorkerView): string {
+function taskPreview(task: TaskView, ticketState: RunTicketState, worker?: WorkerView, lost = false): string {
+  const prefix = lost ? '执行窗口已结束/已失联 · ' : ''
+  const preview = taskPreviewBody(task, ticketState, worker)
+  return `${prefix}${preview}`
+}
+
+function taskPreviewBody(task: TaskView, ticketState: RunTicketState, worker?: WorkerView): string {
   if (ticketState === 'blocked') return task.blockedQuestion || blockedQuestion(task)
   if (ticketState === 'failed') {
     return compactPreview(task.resultTitle || task.result || '任务状态为 failed')
@@ -250,6 +258,40 @@ function taskPreview(task: TaskView, ticketState: RunTicketState, worker?: Worke
       : '已派发 · 运行情况待确认'
   }
   return compactPreview(task.resultTitle || task.result || '待派发 · 等外部事件')
+}
+
+interface LostTaskContext {
+  actionable: boolean
+  runHasLiveWorker: boolean
+  task: Pick<TaskView, 'updatedAt'>
+  worker?: WorkerView | null
+  run: Pick<RunView, 'updatedAt'>
+  nowMs: number
+  lostGraceMs: number
+}
+
+function latestActivityMs(task: Pick<TaskView, 'updatedAt'>, worker: WorkerView | null | undefined, run: Pick<RunView, 'updatedAt'>): number {
+  const values = [task.updatedAt, worker?.updatedAt || '', run.updatedAt]
+    .map(timestampMs)
+    .filter((ms) => ms > 0)
+  return values.length ? Math.max(...values) : 0
+}
+
+/**
+ * A blocked/failed/overdue task is considered lost when its run has no live worker,
+ * its worker window ended (stopped/failed/exited/released), and the last activity
+ * (task, worker release or run update) is older than the short grace window.
+ */
+export function isLostActionableTask(context: LostTaskContext): boolean {
+  if (!context.actionable) return false
+  if (context.runHasLiveWorker) return false
+  const worker = context.worker
+  if (!worker) return false
+  if ((worker.liveness || '').trim().toLowerCase() === 'live') return false
+  if (!workerWindowEnded(worker)) return false
+  const activityMs = latestActivityMs(context.task, worker, context.run)
+  if (activityMs <= 0) return false
+  return context.nowMs - activityMs > Math.max(0, context.lostGraceMs)
 }
 
 function addCompletedGroup(map: Map<string, { label: string; count: number }>, key: string, label: string): void {
@@ -284,7 +326,8 @@ export function buildRunDescriptors(
   workspaces: readonly WorkspaceView[],
   projects: readonly RunProjectView[],
   now: number | Date = Date.now(),
-  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS
+  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS,
+  lostGraceMs: number = RUN_LOST_GRACE_MS
 ): DescriptorBuildResult {
   const today = localDateString(now instanceof Date ? now : new Date(now))
   const nowMs = now instanceof Date ? now.getTime() : now
@@ -326,11 +369,32 @@ export function buildRunDescriptors(
       const overdue = isOverduePending(normalizedTask, today)
       const ticketStatus = taskTicketState(normalizedTask, overdue)
       const terminal = taskHasTerminalStatus(task.status) || ticketStatus === 'cancelled'
-      if (!terminal) runHasUnfinished = true
+      const baseActionable =
+        ticketStatus === 'blocked' || ticketStatus === 'failed' || ticketStatus === 'overdue-pending'
+      const activeTask = ACTIVE_TASK_STATUSES.has(task.status) && ticketStatus !== 'overdue-pending'
+      const lost = isLostActionableTask({
+        actionable: baseActionable,
+        runHasLiveWorker,
+        task: normalizedTask,
+        worker,
+        run,
+        nowMs,
+        lostGraceMs
+      })
+      const historical =
+        !runHasLiveWorker &&
+        (ticketStatus === 'completed' ||
+          ticketStatus === 'cancelled' ||
+          lost ||
+          (!activeTask && isStale(normalizedTask.updatedAt || run.updatedAt)))
+      const actionable = baseActionable && !historical
+      if (!terminal && !historical) runHasUnfinished = true
       if (ACTIVE_TASK_STATUSES.has(task.status)) stats.activeTasks += 1
-      if (task.status === 'blocked') stats.blockedTasks += 1
-      if (task.status === 'failed' && ticketStatus !== 'cancelled') stats.failedTasks += 1
-      if (overdue) stats.overduePendingTasks += 1
+      if (!historical) {
+        if (task.status === 'blocked') stats.blockedTasks += 1
+        if (task.status === 'failed' && ticketStatus !== 'cancelled') stats.failedTasks += 1
+        if (overdue) stats.overduePendingTasks += 1
+      }
 
       const completed = COMPLETED_TASK_STATUSES.has(task.status)
       if (completed) {
@@ -341,17 +405,9 @@ export function buildRunDescriptors(
         addCompletedGroup(completedByAgent, loc.agent, loc.agent)
       }
 
-      const actionable =
-        ticketStatus === 'blocked' || ticketStatus === 'failed' || ticketStatus === 'overdue-pending'
-      const activeTask = ACTIVE_TASK_STATUSES.has(task.status) && ticketStatus !== 'overdue-pending'
-      const historical =
-        !runHasLiveWorker &&
-        (ticketStatus === 'completed' ||
-          ticketStatus === 'cancelled' ||
-          (!activeTask && isStale(normalizedTask.updatedAt || run.updatedAt)))
       const desiredBucket: ReviewBucket = actionable
         ? 'review'
-        : ACTIVE_TASK_STATUSES.has(task.status)
+        : !historical && activeTask
           ? 'working'
           : 'done'
       descriptors.push({
@@ -368,8 +424,8 @@ export function buildRunDescriptors(
         workspaceName: loc.workspaceName,
         agent: loc.agent,
         title: normalizedTask.title,
-        preview: taskPreview(normalizedTask, ticketStatus, worker),
-        rawState: actionable ? 'blocked' : ACTIVE_TASK_STATUSES.has(task.status) ? 'working' : 'done',
+        preview: taskPreview(normalizedTask, ticketStatus, worker, lost),
+        rawState: actionable ? 'blocked' : !historical && activeTask ? 'working' : 'done',
         needsDecision: actionable,
         ticketStatus,
         status: task.status,
@@ -383,6 +439,7 @@ export function buildRunDescriptors(
         spec: compactPreview(task.spec, 300),
         result: compactPreview(task.result, 300),
         ...(worker?.terminal ? { workerTerminal: worker.terminal } : {}),
+        ...(lost ? { lost: true } : {}),
         desiredBucket,
         ...(desiredBucket === 'done' ? { trackedOnly: true } : {}),
         ...(historical ? { historical: true } : {})
@@ -487,10 +544,12 @@ export function buildRunDescriptors(
   stats.failedTasks = stats.failedTasks
   stats.overduePendingTasks = stats.overduePendingTasks
   stats.actionableMessages = descriptors.filter(
-    (descriptor) => descriptor.ticketStatus === 'unanswered' && descriptor.desiredBucket === 'review'
+    (descriptor) =>
+      descriptor.ticketStatus === 'unanswered' && descriptor.desiredBucket === 'review' && !descriptor.historical
   ).length
   stats.noRouterRuns = descriptors.filter(
-    (descriptor) => descriptor.ticketStatus === 'no-router' && descriptor.desiredBucket === 'review'
+    (descriptor) =>
+      descriptor.ticketStatus === 'no-router' && descriptor.desiredBucket === 'review' && !descriptor.historical
   ).length
   stats.byRun = groupsFromMap(completedByRun)
   stats.byProject = groupsFromMap(completedByProject)
@@ -548,7 +607,8 @@ function cardFromDescriptor(descriptor: RunCardDescriptor, record: RunCardRecord
     ...(descriptor.spec ? { spec: descriptor.spec } : {}),
     ...(descriptor.result ? { result: descriptor.result } : {}),
     ...(descriptor.workerTerminal ? { workerTerminal: descriptor.workerTerminal } : {}),
-    ...(descriptor.historical ? { historical: true } : {})
+    ...(descriptor.historical || record.dismissedAt ? { historical: true } : {}),
+    ...(descriptor.lost ? { lost: true } : {})
   }
 }
 
@@ -580,7 +640,18 @@ export function reconcileRunCards(
     seenIds.add(descriptor.id)
     const old = prev.records[descriptor.id]
     const fingerprintChanged = Boolean(old && old.fingerprint !== descriptor.fingerprint)
-    if (old?.manualConfirmed && !fingerprintChanged) {
+    if (old?.dismissedAt && !fingerprintChanged && (descriptor.historical || descriptor.desiredBucket === 'done')) {
+      const record: RunCardRecord = {
+        ...old,
+        bucket: 'done',
+        reviewSinceAt: null,
+        lastSeenAt: options.now
+      }
+      nextRecords[descriptor.id] = record
+      cards.push(cardFromDescriptor(descriptor, record))
+      continue
+    }
+    if (old?.manualConfirmed && !fingerprintChanged && old.bucket === 'done') {
       const record: RunCardRecord = { ...old, lastSeenAt: options.now }
       nextRecords[descriptor.id] = record
       cards.push(cardFromDescriptor(descriptor, record))
@@ -591,7 +662,7 @@ export function reconcileRunCards(
     let record: RunCardRecord
     if (descriptor.desiredBucket === 'done') {
       if (!old) continue
-      if (old.bucket === 'review' && old.manualReopenAt && !fingerprintChanged) {
+      if (!descriptor.historical && old.bucket === 'review' && old.manualReopenAt && !fingerprintChanged) {
         // A manually reopened card stays visible until the user confirms it or its underlying state changes.
         record = { ...old, lastSeenAt: options.now }
         nextRecords[descriptor.id] = record
@@ -606,10 +677,11 @@ export function reconcileRunCards(
         completedAt: old.completedAt ?? options.now,
         manualConfirmed: old.manualConfirmed,
         manualReopenAt: old.manualReopenAt ?? null,
-        lastSeenAt: options.now
+        lastSeenAt: options.now,
+        ...(old.dismissedAt && !fingerprintChanged ? { dismissedAt: old.dismissedAt } : {})
       }
     } else if (descriptor.desiredBucket === 'review') {
-      if (old && old.bucket === 'done' && !fingerprintChanged) {
+      if (old && old.bucket === 'done' && !fingerprintChanged && !old.dismissedAt) {
         record = { ...old, lastSeenAt: options.now, fingerprint: descriptor.fingerprint }
       } else {
         const enteringReview = !old || old.bucket !== 'review'
@@ -671,6 +743,52 @@ export function reconcileRunCards(
   }
 }
 
+/**
+ * One-click clean for history / lost Run cards. Only historical descriptors and
+ * completed/cancelled tasks are archived; active/live/grace-period tasks, sessions,
+ * bots and review work are untouched.
+ * Records keep a `dismissedAt` marker so the same unchanged item stays hidden, while a
+ * changed fingerprint can still surface the task again later.
+ */
+export function cleanRunCards(
+  prevInput: PersistedRunStore,
+  descriptors: readonly RunCardDescriptor[],
+  options: { now: number }
+): { store: PersistedRunStore; cleanedIds: string[] } {
+  const prev = normalizeRunStore(prevInput)
+  const nextRecords: Record<string, RunCardRecord> = { ...prev.records }
+  const cleanedIds: string[] = []
+  for (const descriptor of descriptors) {
+    const cleanable =
+      descriptor.historical ||
+      descriptor.ticketStatus === 'completed' ||
+      descriptor.ticketStatus === 'cancelled'
+    if (!cleanable || descriptor.desiredBucket === 'working') continue
+    const old = prev.records[descriptor.id]
+    if (old?.dismissedAt && old.bucket === 'done' && old.fingerprint === descriptor.fingerprint) continue
+    cleanedIds.push(descriptor.id)
+    nextRecords[descriptor.id] = {
+      id: descriptor.id,
+      bucket: 'done',
+      fingerprint: descriptor.fingerprint,
+      reviewSinceAt: null,
+      completedAt: old?.completedAt ?? options.now,
+      manualConfirmed: old?.manualConfirmed ?? false,
+      manualReopenAt: null,
+      lastSeenAt: options.now,
+      dismissedAt: options.now
+    }
+  }
+  return {
+    store: {
+      ...prev,
+      bootstrapped: true,
+      records: nextRecords
+    },
+    cleanedIds
+  }
+}
+
 export function confirmRunCard(
   prevInput: PersistedRunStore,
   id: string,
@@ -720,14 +838,16 @@ export function buildScanItems(
   snapshot: RunBoardSnapshot,
   now: number | Date = Date.now(),
   localRecords: Readonly<Record<string, RunCardRecord>> = {},
-  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS
+  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS,
+  lostGraceMs: number = RUN_LOST_GRACE_MS
 ): ScanItem[] {
   const { descriptors } = buildRunDescriptors(
     snapshot.runs,
     snapshot.workspaces,
     snapshot.projects,
     now,
-    historyMaxAgeMs
+    historyMaxAgeMs,
+    lostGraceMs
   )
   const items: ScanItem[] = []
   for (const descriptor of descriptors) {
@@ -842,6 +962,7 @@ export interface RunRow {
   summary: string
   updatedAt: string
   overdue: boolean
+  lost?: boolean
   dependencies: string[]
   blockedQuestion?: string
   reviewDate?: string
@@ -858,7 +979,8 @@ export interface RunRow {
 export function buildRunRows(
   snapshot: RunBoardSnapshot,
   now: number | Date = Date.now(),
-  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS
+  historyMaxAgeMs: number = RUN_HISTORY_MAX_AGE_MS,
+  lostGraceMs: number = RUN_LOST_GRACE_MS
 ): RunRow[] {
   const today = localDateString(now instanceof Date ? now : new Date(now))
   const nowMs = now instanceof Date ? now.getTime() : now
@@ -888,13 +1010,25 @@ export function buildRunRows(
       const overdue = isOverduePending(normalizedTask, today)
       const ticketStatus = taskTicketState(normalizedTask, overdue)
       const terminal = taskHasTerminalStatus(task.status) || ticketStatus === 'cancelled'
-      const actionable = ticketStatus === 'blocked' || ticketStatus === 'failed' || ticketStatus === 'overdue-pending'
+      const baseActionable =
+        ticketStatus === 'blocked' || ticketStatus === 'failed' || ticketStatus === 'overdue-pending'
       const activeTask = ACTIVE_TASK_STATUSES.has(task.status) && ticketStatus !== 'overdue-pending'
+      const lost = isLostActionableTask({
+        actionable: baseActionable,
+        runHasLiveWorker,
+        task: normalizedTask,
+        worker,
+        run,
+        nowMs,
+        lostGraceMs
+      })
       const historical =
         !runHasLiveWorker &&
         (ticketStatus === 'completed' ||
           ticketStatus === 'cancelled' ||
+          lost ||
           (!activeTask && isStale(normalizedTask.updatedAt || run.updatedAt)))
+      const actionable = baseActionable && !historical
       const section: RunRow['section'] = historical
         ? 'history'
         : actionable
@@ -927,9 +1061,10 @@ export function buildRunRows(
         workspaceName: loc.workspaceName,
         project: loc.project,
         projectName: loc.projectName,
-        summary: taskPreview(normalizedTask, ticketStatus, worker),
+        summary: taskPreview(normalizedTask, ticketStatus, worker, lost),
         updatedAt: task.updatedAt || run.updatedAt,
         overdue,
+        ...(lost ? { lost: true } : {}),
         dependencies: task.dependencies || [],
         ...(normalizedTask.blockedQuestion ? { blockedQuestion: normalizedTask.blockedQuestion } : {}),
         ...(normalizedTask.reviewDate ? { reviewDate: normalizedTask.reviewDate } : {}),
@@ -1012,7 +1147,14 @@ export function runRowMatches(row: RunRow, filter: RunFilter): boolean {
   if (filter.workspace && filter.workspace !== '__all__' && row.workspace !== filter.workspace) return false
   if (filter.project && filter.project !== '__all__' && row.project !== filter.project) return false
   if (filter.agent && filter.agent !== '__all__' && row.agent !== filter.agent) return false
-  if (filter.status && filter.status !== '__all__' && row.ticketStatus !== filter.status) return false
+  if (filter.status && filter.status !== '__all__') {
+    if (filter.status === 'urgent') {
+      if (row.section === 'history') return false
+      if (!['blocked', 'failed', 'overdue-pending'].includes(row.ticketStatus)) return false
+    } else if (row.ticketStatus !== filter.status) {
+      return false
+    }
+  }
   if (!filter.includeHistory && row.section === 'history') return false
   const needle = (filter.query || '').trim().toLocaleLowerCase()
   if (needle) {

@@ -97,6 +97,10 @@ const runScanResult = atom<import('./osaProtocol').ScanResult | null>(null)
 const runDoctorBusy = atom<boolean>(false)
 const runDoctorReport = atom<DoctorReport | null>(null)
 const runDoctorError = atom<string>('')
+type QuickView = 'all' | 'review' | 'urgent' | 'run-pending' | 'working'
+const quickView = atom<QuickView>('all')
+const runSectionOpen = atom<boolean>(false)
+const runCleanBusy = atom<boolean>(false)
 
 let detailSeq = 0
 let searchTimer: ReturnType<typeof setTimeout> | undefined
@@ -271,6 +275,54 @@ async function handleScanNow(): Promise<void> {
     set(notice, { tone: 'danger', text: `队列巡检失败：${errorText(err)}` })
   } finally {
     set(runScanBusy, false)
+  }
+}
+
+function applyQuickView(view: QuickView): void {
+  const current = read(quickView)
+  const next: QuickView = current === view ? 'all' : view
+  set(quickView, next)
+  if (next === 'urgent') {
+    set(runSectionOpen, true)
+    set(runStatus, 'urgent')
+    set(runShowHistory, false)
+    set(notice, null)
+  } else if (next === 'run-pending') {
+    set(runSectionOpen, true)
+    set(runStatus, ALL)
+    set(runShowHistory, false)
+    set(notice, null)
+  } else {
+    if (current === 'urgent' || current === 'run-pending') set(runStatus, ALL)
+    set(runSectionOpen, false)
+  }
+}
+
+async function handleClean(): Promise<void> {
+  if (read(runCleanBusy)) return
+  set(runCleanBusy, true)
+  try {
+    const res = (await plugin.request('runs.clean', {}, { timeoutMs: 30000 })) as {
+      ok?: boolean
+      message?: string
+      cleaned?: number
+      snapshot?: BoardSnapshot
+    }
+    if (res?.snapshot) applySnapshot(res.snapshot)
+    if (res?.ok === false) {
+      set(notice, { tone: 'danger', text: res.message || '清理失败' })
+    } else {
+      const cleaned = typeof res?.cleaned === 'number' ? res.cleaned : 0
+      set(notice, {
+        tone: cleaned > 0 ? 'success' : 'neutral',
+        text: res?.message || (cleaned > 0 ? `已清理 ${cleaned} 项` : '没有可清理的项')
+      })
+      void fetchRuns(false)
+    }
+  } catch (err) {
+    set(notice, { tone: 'danger', text: `清理失败：${errorText(err)}` })
+  } finally {
+    set(runCleanBusy, false)
   }
 }
 
@@ -527,6 +579,7 @@ function runTicketLabel(status: string): { text: string; tone: 'neutral' | 'acce
 }
 
 function cardTicketLabel(card: ReviewCard): { text: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' } {
+  if (card.lost) return { text: '已失联', tone: 'neutral' }
   if (card.overdue) return { text: '到期复查', tone: 'danger' }
   if (card.ticketStatus) return runTicketLabel(card.ticketStatus)
   if (card.needsDecision) return { text: '需你拍板', tone: 'danger' }
@@ -545,6 +598,10 @@ function isRunTicketCard(card: ReviewCard): boolean {
 }
 
 export function setup(ctx: PanelContext): void {
+  set(quickView, 'all')
+  set(runSectionOpen, false)
+  set(runStatus, ALL)
+  set(runShowHistory, false)
   ctx.subscriptions.push(
     plugin.on('board.changed', (snap) => {
       applySnapshot(snap)
@@ -1192,7 +1249,7 @@ function runRowView(row: RunRow) {
   const expanded = Boolean(read(runExpanded)[selection.key])
   const isReplying = read(runReplyKey) === selection.key
   const draft = read(runReplyDraft)
-  const ticket = runTicketLabel(row.ticketStatus)
+  const ticket = row.lost ? { text: '已失联', tone: 'neutral' as const } : runTicketLabel(row.ticketStatus)
   const kindLabel = row.kind === 'task' ? '工单' : row.kind === 'message' ? '消息' : 'Run'
   const updatedMs = Date.parse(row.updatedAt || '')
   const canReply = row.kind === 'message' && row.section !== 'history'
@@ -1393,7 +1450,9 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   const doctorBusy = read(runDoctorBusy)
   const doctor = read(runDoctorReport)
   const doctorError = read(runDoctorError)
-  const includeHistory = data.settings.showCompleted || read(runShowHistory)
+  const quick = read(quickView)
+  const includeHistory =
+    (data.settings.showCompleted || read(runShowHistory)) && quick !== 'urgent' && quick !== 'run-pending'
 
   const effective: RunBoardSnapshot = boardData || emptyRunBoardSnapshot(data.refreshedAt)
   const rows = buildRunRows(effective, Date.now())
@@ -1447,6 +1506,7 @@ function RunBoardSection({ data }: { data: BoardSnapshot }) {
   ]
   const statusOptions = [
     { value: ALL, label: '全部状态' },
+    { value: 'urgent', label: '紧急（阻塞/失败/到期）' },
     { value: 'blocked', label: '阻塞' },
     { value: 'failed', label: '失败' },
     { value: 'overdue-pending', label: '到期复查' },
@@ -1893,28 +1953,98 @@ export default function Panel() {
   const mainWorkingCards = workingCards.filter((c) => !isRunTicketCard(c))
   const doneCards = visibleCards.filter((c) => c.bucket === 'done')
   const urgentCount = data.runSummary?.urgent ?? 0
+  const quick = read(quickView)
+  const cleaning = read(runCleanBusy)
+  const urgentMainCards = mainReviewCards.filter(
+    (card) =>
+      card.source === 'bot-item' ||
+      card.needsDecision ||
+      card.ticketStatus === 'blocked' ||
+      card.ticketStatus === 'failed' ||
+      card.ticketStatus === 'overdue-pending'
+  )
+  const showReviewSection = quick === 'all' || quick === 'review'
+  const showWorkingSection = quick === 'all' || quick === 'working'
+  const showUrgentSection = quick === 'urgent'
+  const showRunSection = quick === 'all' || quick === 'urgent' || quick === 'run-pending'
+  const showCompletedSection = quick === 'all' && data.settings.showCompleted
 
   return (
     <Stack gap="md">
       <Row justify="between" align="center" gap="xs">
         <Row gap="xs" align="center" wrap>
           <Heading level={2}>审查看板</Heading>
-          <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
-          {urgentCount > 0 ? <Badge tone="danger">紧急 {urgentCount}</Badge> : null}
-          {runReviewCards.length > 0 ? <Badge tone="warning">Run 待处理 {runReviewCards.length}</Badge> : null}
-          {mainWorkingCards.length > 0 ? <Badge tone="accent">进行中 {mainWorkingCards.length}</Badge> : null}
+          <Button
+            size="xs"
+            tone={reviewCards.length > 0 ? 'warning' : 'success'}
+            variant={quick === 'review' ? 'solid' : 'outline'}
+            tooltip="聚焦展示待我审查列表（Bot Needs you + 待审卡片）"
+            onPress={() => applyQuickView('review')}
+          >
+            待审 {reviewCards.length}
+          </Button>
+          {urgentCount > 0 ? (
+            <Button
+              size="xs"
+              tone="danger"
+              variant={quick === 'urgent' ? 'solid' : 'outline'}
+              tooltip="立即展示紧急项：自动展开 Run / 工单并筛选阻塞、失败、到期复查"
+              onPress={() => applyQuickView('urgent')}
+            >
+              紧急 {urgentCount}
+            </Button>
+          ) : null}
+          {runReviewCards.length > 0 ? (
+            <Button
+              size="xs"
+              tone="warning"
+              variant={quick === 'run-pending' ? 'solid' : 'outline'}
+              tooltip="自动展开 Run / 工单并显示当前待处理项（排除历史）"
+              onPress={() => applyQuickView('run-pending')}
+            >
+              Run 待处理 {runReviewCards.length}
+            </Button>
+          ) : null}
+          {mainWorkingCards.length > 0 ? (
+            <Button
+              size="xs"
+              tone="accent"
+              variant={quick === 'working' ? 'solid' : 'outline'}
+              tooltip="聚焦展示进行中列表"
+              onPress={() => applyQuickView('working')}
+            >
+              进行中 {mainWorkingCards.length}
+            </Button>
+          ) : null}
+          {quick !== 'all' ? (
+            <Button size="xs" variant="ghost" tooltip="恢复默认审查看板视图" onPress={() => applyQuickView('all')}>
+              显示全部
+            </Button>
+          ) : null}
         </Row>
-        <IconButton
-          icon="refresh"
-          label="刷新看板"
-          tooltip="立即重新同步对话与 Run / 工单状态"
-          size="xs"
-          variant="ghost"
-          onPress={() => {
-            void fetchBoard(true)
-            void fetchRuns(true)
-          }}
-        />
+        <Row gap="xs" align="center">
+          <Button
+            size="xs"
+            variant="outline"
+            icon="delete"
+            disabled={cleaning}
+            tooltip="清理历史与失联工单（不影响进行中、宽限期内任务、Bot 与会话）"
+            onPress={() => void handleClean()}
+          >
+            {cleaning ? '清理中…' : '清理'}
+          </Button>
+          <IconButton
+            icon="refresh"
+            label="刷新看板"
+            tooltip="立即重新同步对话与 Run / 工单状态"
+            size="xs"
+            variant="ghost"
+            onPress={() => {
+              void fetchBoard(true)
+              void fetchRuns(true)
+            }}
+          />
+        </Row>
       </Row>
 
       <Row gap="xs" wrap align="center">
@@ -1971,102 +2101,147 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      <Stack gap="sm">
-        <Row justify="between" align="center" gap="xs">
-          <Row gap="xs" align="center">
-            <Heading level={3}>待我审查</Heading>
-            {botNeedsYouCards.length > 0 ? (
-              <Badge tone="danger">Needs you {botNeedsYouCards.length}</Badge>
-            ) : null}
+      {showUrgentSection ? (
+        <Stack gap="sm">
+          <Row justify="between" align="center" gap="xs">
+            <Row gap="xs" align="center">
+              <Heading level={3}>紧急项</Heading>
+              <Badge tone="danger">{urgentCount}</Badge>
+            </Row>
+            <Button size="xs" variant="ghost" onPress={() => applyQuickView('all')}>
+              显示全部
+            </Button>
           </Row>
-          <Text size="xs" muted>
-            {mainReviewCards.length} 条
-          </Text>
-        </Row>
-
-        {botNeedsYouCards.length > 0 ? (
-          <Callout tone="warning" title={`Bot 需要你确认（${botNeedsYouCards.length}）`} icon="bell">
+          {urgentMainCards.length === 0 ? (
+            <Text size="xs" muted>
+              主区没有紧急卡片；下方「Run / 工单」已自动展开并筛选阻塞、失败与到期复查任务。
+            </Text>
+          ) : (
             <Stack gap="xs">
-              {botNeedsYouCards.map((card) => (
-                <BotNeedsYouCardView key={card.id} card={card} />
+              {urgentMainCards.map((card) =>
+                card.source === 'bot-item' ? (
+                  <BotNeedsYouCardView key={card.id} card={card} />
+                ) : (
+                  <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
+                )
+              )}
+            </Stack>
+          )}
+          <Text size="xs" muted>
+            Run / 工单已自动展开并切换到紧急筛选（阻塞 / 失败 / 到期复查，排除历史）。
+          </Text>
+        </Stack>
+      ) : null}
+
+      {showUrgentSection && (showReviewSection || showWorkingSection || showRunSection) ? <Separator /> : null}
+
+      {showReviewSection ? (
+        <Stack gap="sm">
+          <Row justify="between" align="center" gap="xs">
+            <Row gap="xs" align="center">
+              <Heading level={3}>待我审查</Heading>
+              {botNeedsYouCards.length > 0 ? (
+                <Badge tone="danger">Needs you {botNeedsYouCards.length}</Badge>
+              ) : null}
+            </Row>
+            <Text size="xs" muted>
+              {mainReviewCards.length} 条
+            </Text>
+          </Row>
+
+          {botNeedsYouCards.length > 0 ? (
+            <Callout tone="warning" title={`Bot 需要你确认（${botNeedsYouCards.length}）`} icon="bell">
+              <Stack gap="xs">
+                {botNeedsYouCards.map((card) => (
+                  <BotNeedsYouCardView key={card.id} card={card} />
+                ))}
+              </Stack>
+            </Callout>
+          ) : null}
+
+          {mainReviewCards.length === 0 ? (
+            <EmptyState
+              icon="check"
+              title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
+              description={
+                runReviewCards.length > 0
+                  ? `Run / 工单区域有 ${runReviewCards.length} 项待处理，展开下方「Run / 工单」查看。`
+                  : effectiveWorkspace && hostScopedReviewCount > 0
+                    ? `其他工作区还有 ${hostScopedReviewCount} 条待审查对话。`
+                    : '助手回复或 Run 工单需要处理时会自动停在这里，直到你回复或手动点「确认完成」。'
+              }
+            >
+              {effectiveWorkspace && hostScopedReviewCount > 0 ? (
+                <Button size="xs" variant="outline" onPress={() => set(workspaceFilter, ALL_WORKSPACES)}>
+                  {`查看全部工作区（${hostScopedReviewCount}）`}
+                </Button>
+              ) : null}
+            </EmptyState>
+          ) : sessionReviewCards.length > 0 ? (
+            <Stack gap="xs">
+              {sessionReviewCards.map((card) => (
+                <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
               ))}
             </Stack>
-          </Callout>
-        ) : null}
+          ) : null}
 
-        {mainReviewCards.length === 0 ? (
-          <EmptyState
-            icon="check"
-            title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
-            description={
-              runReviewCards.length > 0
-                ? `Run / 工单区域有 ${runReviewCards.length} 项待处理，展开下方「Run / 工单」查看。`
-                : effectiveWorkspace && hostScopedReviewCount > 0
-                  ? `其他工作区还有 ${hostScopedReviewCount} 条待审查对话。`
-                  : '助手回复或 Run 工单需要处理时会自动停在这里，直到你回复或手动点「确认完成」。'
-            }
-          >
-            {effectiveWorkspace && hostScopedReviewCount > 0 ? (
-              <Button size="xs" variant="outline" onPress={() => set(workspaceFilter, ALL_WORKSPACES)}>
-                {`查看全部工作区（${hostScopedReviewCount}）`}
-              </Button>
-            ) : null}
-          </EmptyState>
-        ) : sessionReviewCards.length > 0 ? (
-          <Stack gap="xs">
-            {sessionReviewCards.map((card) => (
-              <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
-            ))}
-          </Stack>
-        ) : null}
+          {mainReviewCards.length > 0 && runReviewCards.length > 0 ? (
+            <Text size="xs" muted>
+              Run / 工单区域另有 {runReviewCards.length} 项待处理，已归入下方独立区域，不混入主队列。
+            </Text>
+          ) : null}
+        </Stack>
+      ) : null}
 
-        {mainReviewCards.length > 0 && runReviewCards.length > 0 ? (
-          <Text size="xs" muted>
-            Run / 工单区域另有 {runReviewCards.length} 项待处理，已归入下方独立区域，不混入主队列。
-          </Text>
-        ) : null}
-      </Stack>
+      {showReviewSection && (showWorkingSection || showRunSection) ? <Separator /> : null}
 
-      <Separator />
+      {showWorkingSection ? (
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>进行中</Heading>
+            <Text size="xs" muted>
+              {mainWorkingCards.length} 条
+            </Text>
+          </Row>
 
-      <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Heading level={3}>进行中</Heading>
-          <Text size="xs" muted>
-            {mainWorkingCards.length} 条
-          </Text>
-        </Row>
+          {mainWorkingCards.length === 0 ? (
+            <Text size="xs" muted>
+              {workingCards.length > 0
+                ? '当前没有正在运行的对话；Run / 工单执行进度见下方「Run / 工单」区域。'
+                : '当前没有正在运行的对话。'}
+            </Text>
+          ) : (
+            <Stack gap="xs">
+              {mainWorkingCards.map((card) => (
+                <WorkingCardView key={card.id} card={card} />
+              ))}
+            </Stack>
+          )}
+        </Stack>
+      ) : null}
 
-        {mainWorkingCards.length === 0 ? (
-          <Text size="xs" muted>
-            {workingCards.length > 0
-              ? '当前没有正在运行的对话；Run / 工单执行进度见下方「Run / 工单」区域。'
-              : '当前没有正在运行的对话。'}
-          </Text>
-        ) : (
-          <Stack gap="xs">
-            {mainWorkingCards.map((card) => (
-              <WorkingCardView key={card.id} card={card} />
-            ))}
-          </Stack>
-        )}
-      </Stack>
+      {showWorkingSection && showRunSection ? <Separator /> : null}
 
-      <Separator />
+      {showRunSection ? (
+        <Collapsible
+          title="Run / 工单"
+          description={
+            quick === 'urgent'
+              ? '紧急筛选 · 仅显示阻塞 / 失败 / 到期复查（排除历史）'
+              : quick === 'run-pending'
+                ? '待处理筛选 · 排除历史记录'
+                : runReviewCards.length > 0
+                  ? `次级区域 · 待处理 ${runReviewCards.length} 项，仅显示当前活跃或近期 Run / 工单，历史默认折叠`
+                  : '次级区域 · 仅显示当前活跃或近期 Run / 工单，历史默认折叠'
+          }
+          open={read(runSectionOpen)}
+          onChange={(next) => set(runSectionOpen, next)}
+        >
+          <RunBoardSection data={data} />
+        </Collapsible>
+      ) : null}
 
-      <Collapsible
-        title="Run / 工单"
-        description={
-          runReviewCards.length > 0
-            ? `次级区域 · 待处理 ${runReviewCards.length} 项，仅显示当前活跃或近期 Run / 工单，历史默认折叠`
-            : '次级区域 · 仅显示当前活跃或近期 Run / 工单，历史默认折叠'
-        }
-        defaultOpen={false}
-      >
-        <RunBoardSection data={data} />
-      </Collapsible>
-
-      {data.settings.showCompleted ? (
+      {showCompletedSection ? (
         <Stack gap="xs">
           <Separator />
           <Collapsible title={`已完成（${doneCards.length}）`} defaultOpen={false}>

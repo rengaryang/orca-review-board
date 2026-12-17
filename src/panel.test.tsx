@@ -179,6 +179,144 @@ test('filters cards by workspace selection and shows Completed only when enabled
   assert.deepEqual(panel.warnings, [])
 })
 
+test('top badges act as clickable views and auto-expand Run/工单 with urgent or pending filters', async () => {
+  const snap = sampleSnapshot(false)
+  const baseReview = snap.cards[0]
+  snap.cards = [
+    { ...baseReview, id: 'c-review', title: '待确认回复', needsDecision: false },
+    { ...baseReview, id: 'c-urgent', title: '需要拍板的会话', needsDecision: true },
+    runCard(),
+    { ...snap.cards[1], id: 'c-working', bucket: 'working' }
+  ]
+  snap.counts = { review: 3, working: 1, done: 0 }
+  snap.runSummary = {
+    totalRuns: 1,
+    activeTasks: 1,
+    completedTasks: 1,
+    blockedTasks: 1,
+    failedTasks: 0,
+    overduePendingTasks: 0,
+    unansweredMessages: 1,
+    noRouterRuns: 0,
+    urgent: 2,
+    todo: 3,
+    truncated: false,
+    omittedRuns: 0,
+    omittedTasks: 0,
+    omittedMessages: 0,
+    omittedWorkspaces: 0,
+    warnings: []
+  }
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => sampleRunSnapshot(),
+      'runs.doctor': () => sampleDoctorReport()
+    }
+  })
+  panel = await mount(panelModule, { host })
+
+  assert.ok(panel.find({ role: 'button', text: /待审 3/ }))
+  assert.ok(panel.find({ role: 'button', text: /紧急 2/ }))
+  assert.ok(panel.find({ role: 'button', text: /Run 待处理 1/ }))
+  assert.ok(panel.find({ role: 'button', text: /进行中 1/ }))
+  assert.ok(panel.find({ role: 'button', text: '清理' }))
+
+  // 待审 focuses the review queue and hides the working section.
+  await panel.press({ role: 'button', text: /待审 3/ })
+  assert.ok(panel.find({ type: 'Heading', text: '待我审查' }))
+  assert.equal(panel.find({ type: 'Heading', text: '进行中' }), null)
+  assert.ok(panel.find({ role: 'button', text: '显示全部' }))
+  await panel.press({ role: 'button', text: '显示全部' })
+  assert.equal(panel.find({ role: 'button', text: '显示全部' }), null)
+  assert.ok(panel.find({ type: 'Heading', text: '进行中' }))
+
+  // 紧急 shows urgent main cards and opens Run/工单 filtered to urgency (history excluded).
+  await panel.press({ role: 'button', text: /紧急 2/ })
+  assert.ok(panel.find({ type: 'Heading', text: '紧急项' }))
+  assert.ok(panel.find({ type: 'Text', text: /需要拍板的会话/ }))
+  assert.ok(panel.find({ type: 'Text', text: /合并登录修复/ }))
+  assert.equal(panel.find({ type: 'Text', text: /已完成工单/ }), null)
+  await panel.press({ role: 'button', text: '显示全部' })
+  assert.ok(panel.find({ type: 'Heading', text: '待我审查' }))
+
+  // Run 待处理 opens Run/工单 directly with history excluded.
+  await panel.press({ role: 'button', text: /Run 待处理 1/ })
+  assert.ok(panel.find({ type: 'Text', text: /合并登录修复/ }))
+  assert.equal(panel.find({ type: 'Text', text: /已完成工单/ }), null)
+  assert.equal(panel.find({ type: 'Heading', text: '待我审查' }), null)
+  await panel.press({ role: 'button', text: '显示全部' })
+
+  // 进行中 focuses the working section; clicking it again restores all.
+  await panel.press({ role: 'button', text: /进行中 1/ })
+  assert.ok(panel.find({ type: 'Heading', text: '进行中' }))
+  assert.equal(panel.find({ type: 'Heading', text: '待我审查' }), null)
+  assert.ok(panel.find({ type: 'Text', text: /自动化部署流水线重构/ }))
+  await panel.press({ role: 'button', text: /进行中 1/ })
+  assert.ok(panel.find({ type: 'Heading', text: '待我审查' }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('清理 button archives cleanable items and reports both cleaned and empty results', async () => {
+  const snap = sampleSnapshot(false)
+  snap.cards = [...snap.cards, runCard()]
+  snap.counts = { review: 2, working: 1, done: 1 }
+  snap.runSummary = {
+    totalRuns: 1,
+    activeTasks: 1,
+    completedTasks: 1,
+    blockedTasks: 1,
+    failedTasks: 0,
+    overduePendingTasks: 0,
+    unansweredMessages: 1,
+    noRouterRuns: 0,
+    urgent: 1,
+    todo: 2,
+    truncated: false,
+    omittedRuns: 0,
+    omittedTasks: 0,
+    omittedMessages: 0,
+    omittedWorkspaces: 0,
+    warnings: []
+  }
+  const afterClean = {
+    ...snap,
+    cards: snap.cards.filter((card) => card.id !== 'runcard::local::run_1::task::t_blocked'),
+    counts: { review: 1, working: 1, done: 1 },
+    runSummary: { ...snap.runSummary!, urgent: 0, todo: 1, blockedTasks: 0 }
+  }
+  let cleanCalls = 0
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'runs.list': () => sampleRunSnapshot(),
+      'runs.doctor': () => sampleDoctorReport(),
+      'runs.clean': () => {
+        cleanCalls += 1
+        if (cleanCalls === 1) {
+          return { ok: true, cleaned: 2, message: '已清理 2 项', snapshot: afterClean }
+        }
+        return { ok: true, cleaned: 0, message: '没有可清理的项', snapshot: afterClean }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+
+  await panel.press({ role: 'button', text: '清理' })
+  assert.equal(cleanCalls, 1)
+  assert.ok(panel.find({ text: /已清理 2 项/ }))
+  assert.ok(panel.find({ text: /待审 1/ }))
+
+  await panel.press({ role: 'button', text: '清理' })
+  assert.equal(cleanCalls, 2)
+  assert.ok(panel.find({ text: /没有可清理的项/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
 test('labels remote/Bot cards, filters by host, and surfaces host sync warnings', async () => {
   const snap = sampleSnapshot(false)
   snap.hosts = [

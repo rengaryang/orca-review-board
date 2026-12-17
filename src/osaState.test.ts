@@ -18,6 +18,7 @@ import {
   buildRunDescriptors,
   buildRunRows,
   buildScanItems,
+  cleanRunCards,
   confirmRunCard,
   emptyRunStore,
   evaluateMessage,
@@ -295,6 +296,350 @@ describe('OSA data mapping', () => {
   })
 })
 
+describe('Lost / ended-window Run tickets and cleanup', () => {
+  const HOUR = 60 * 60 * 1000
+  const DAY = 24 * HOUR
+  const ago = (ms: number) => new Date(NOW - ms).toISOString()
+
+  function cndevLostCase() {
+    const taskUpdatedAt = ago(2 * DAY + 18 * HOUR)
+    const releasedAt = ago(2 * DAY + 17 * HOUR)
+    const lostRun = run({
+      runId: 'run_9058f29a5685',
+      name: '只读分析 hyctl',
+      objective: '只读分析 hyctl 仓库 vedb_v2.6.0 代码',
+      host: 'cndev',
+      hostName: 'cndev',
+      updatedAt: taskUpdatedAt,
+      workers: [
+        worker({
+          dispatchId: 'ctx_48e7d269a054',
+          taskId: 'task_aa838ecafca2',
+          state: 'stopped',
+          liveness: 'exited',
+          activity: '',
+          terminal: 'structworker_8493a570',
+          terminalState: 'released',
+          workspace: 'f53b13af-remote',
+          updatedAt: releasedAt
+        })
+      ],
+      tasks: [
+        task({
+          id: 'task_aa838ecafca2',
+          runId: 'run_9058f29a5685',
+          title: '只读分析 hyctl 仓库 vedb_v2.6.0 代码',
+          status: 'blocked',
+          result: '问题：补丁包下载失败，是否重试？',
+          dispatchId: 'ctx_48e7d269a054',
+          updatedAt: taskUpdatedAt
+        })
+      ]
+    })
+    return { lostRun, taskUpdatedAt, releasedAt }
+  }
+
+  test('reproduces the stale cndev blocked ticket: auto-archived as lost history, excluded from review/urgent/scan and migrated from review', () => {
+    const { lostRun } = cndevLostCase()
+    const id = runTaskCardId('cndev', 'run_9058f29a5685', 'task_aa838ecafca2')
+    const { descriptors, stats } = buildRunDescriptors([lostRun], workspaces, projects, NOW)
+    const descriptor = descriptors.find((candidate) => candidate.id === id)!
+    assert.ok(descriptor)
+    assert.equal(descriptor.lost, true)
+    assert.equal(descriptor.historical, true)
+    assert.equal(descriptor.desiredBucket, 'done')
+    assert.equal(descriptor.needsDecision, false)
+    assert.match(descriptor.preview, /执行窗口已结束/)
+    assert.equal(stats.blockedTasks, 0)
+    assert.equal(stats.actionableMessages, 0)
+
+    const snapshot: RunBoardSnapshot = {
+      ...emptyRunBoardSnapshot(NOW),
+      runs: [lostRun],
+      workspaces,
+      projects
+    }
+    const rows = buildRunRows(snapshot, NOW)
+    const row = rows.find((candidate) => candidate.taskId === 'task_aa838ecafca2')!
+    assert.equal(row.section, 'history')
+    assert.equal(row.lost, true)
+    assert.match(row.summary, /执行窗口已结束/)
+    assert.equal(runRowMatches(row, { includeHistory: false }), false)
+    assert.equal(runRowMatches(row, { includeHistory: true }), true)
+    assert.equal(runRowMatches(row, { status: 'urgent' }), false)
+
+    assert.equal(
+      buildScanItems(snapshot, NOW, {}).some((item) => item.taskId === 'task_aa838ecafca2'),
+      false
+    )
+
+    // A 0.2.0 store may already hold the ticket in `review`; reconcile migrates it to done/history.
+    const legacyStore = {
+      version: 1 as const,
+      bootstrapped: true,
+      records: {
+        [id]: {
+          id,
+          bucket: 'review' as const,
+          fingerprint: descriptor.fingerprint,
+          reviewSinceAt: NOW - 2 * DAY,
+          completedAt: null,
+          manualConfirmed: false,
+          manualReopenAt: NOW - 2 * DAY,
+          lastSeenAt: NOW - 1000
+        }
+      }
+    }
+    const migrated = reconcileRunCards(legacyStore, descriptors, { now: NOW, bootstrapped: true })
+    assert.equal(migrated.store.records[id].bucket, 'done')
+    assert.equal(migrated.newlyInReview.some((card) => card.id === id), false)
+    const migratedCard = migrated.cards.find((card) => card.id === id)!
+    assert.equal(migratedCard.bucket, 'done')
+    assert.equal(migratedCard.historical, true)
+    assert.equal(migratedCard.lost, true)
+
+    // First install never creates a review card for an already-lost historical task.
+    const first = reconcileRunCards(emptyRunStore(), descriptors, { now: NOW, bootstrapped: true })
+    assert.equal(first.store.records[id], undefined)
+    assert.equal(first.cards.some((card) => card.id === id), false)
+  })
+
+  test('keeps live-worker, within-grace and normal overdue-pending work; archives only ended-window overdue when stale', () => {
+    const recent = ago(10 * 60 * 1000)
+    const withinGrace = run({
+      runId: 'run_grace',
+      updatedAt: recent,
+      workers: [
+        worker({
+          dispatchId: 'ctx_g',
+          taskId: 't_grace',
+          state: 'stopped',
+          liveness: 'exited',
+          updatedAt: recent
+        })
+      ],
+      tasks: [
+        task({
+          id: 't_grace',
+          runId: 'run_grace',
+          status: 'blocked',
+          result: '问题：宽限期内仍待审？',
+          dispatchId: 'ctx_g',
+          updatedAt: recent
+        })
+      ]
+    })
+    const liveWorker = run({
+      runId: 'run_live',
+      updatedAt: ago(2 * DAY),
+      workers: [
+        worker({
+          dispatchId: 'ctx_live',
+          taskId: 't_live',
+          state: 'running',
+          liveness: 'live',
+          updatedAt: ago(2 * DAY)
+        })
+      ],
+      tasks: [
+        task({
+          id: 't_live',
+          runId: 'run_live',
+          status: 'blocked',
+          result: '问题：仍在等待在线执行者？',
+          dispatchId: 'ctx_live',
+          updatedAt: ago(2 * DAY)
+        })
+      ]
+    })
+    const overduePending = run({
+      runId: 'run_overdue',
+      updatedAt: ago(2 * HOUR),
+      workers: [],
+      tasks: [
+        task({
+          id: 't_overdue',
+          runId: 'run_overdue',
+          status: 'pending',
+          result: '复查：2026-12-10',
+          updatedAt: ago(2 * HOUR)
+        })
+      ]
+    })
+    const overdueLost = run({
+      runId: 'run_overdue_lost',
+      updatedAt: ago(2 * DAY),
+      workers: [
+        worker({
+          dispatchId: 'ctx_ol',
+          taskId: 't_overdue_lost',
+          state: 'stopped',
+          liveness: 'exited',
+          updatedAt: ago(2 * DAY)
+        })
+      ],
+      tasks: [
+        task({
+          id: 't_overdue_lost',
+          runId: 'run_overdue_lost',
+          status: 'pending',
+          result: '复查：2026-12-10',
+          dispatchId: 'ctx_ol',
+          updatedAt: ago(2 * DAY)
+        })
+      ]
+    })
+    const runs = [withinGrace, liveWorker, overduePending, overdueLost]
+    const { descriptors } = buildRunDescriptors(runs, workspaces, projects, NOW)
+    const byId = new Map(descriptors.map((descriptor) => [descriptor.id, descriptor]))
+
+    const grace = byId.get(runTaskCardId('local', 'run_grace', 't_grace'))!
+    assert.equal(grace.historical, undefined)
+    assert.equal(grace.lost, undefined)
+    assert.equal(grace.desiredBucket, 'review')
+    assert.equal(grace.needsDecision, true)
+
+    const live = byId.get(runTaskCardId('local', 'run_live', 't_live'))!
+    assert.equal(live.historical, undefined)
+    assert.equal(live.lost, undefined)
+    assert.equal(live.desiredBucket, 'review')
+    assert.equal(live.needsDecision, true)
+
+    const overdue = byId.get(runTaskCardId('local', 'run_overdue', 't_overdue'))!
+    assert.equal(overdue.historical, undefined)
+    assert.equal(overdue.lost, undefined)
+    assert.equal(overdue.ticketStatus, 'overdue-pending')
+    assert.equal(overdue.desiredBucket, 'review')
+    assert.equal(overdue.needsDecision, true)
+
+    const overdueClosed = byId.get(runTaskCardId('local', 'run_overdue_lost', 't_overdue_lost'))!
+    assert.equal(overdueClosed.historical, true)
+    assert.equal(overdueClosed.lost, true)
+    assert.equal(overdueClosed.desiredBucket, 'done')
+
+    const snapshot: RunBoardSnapshot = {
+      ...emptyRunBoardSnapshot(NOW),
+      runs,
+      workspaces,
+      projects
+    }
+    const rows = buildRunRows(snapshot, NOW)
+    assert.equal(rows.find((row) => row.taskId === 't_grace')!.section, 'attention')
+    assert.equal(rows.find((row) => row.taskId === 't_live')!.section, 'attention')
+    assert.equal(rows.find((row) => row.taskId === 't_overdue')!.section, 'attention')
+    assert.equal(rows.find((row) => row.taskId === 't_overdue_lost')!.section, 'history')
+
+    const scanKeys = buildScanItems(snapshot, NOW, {}).map((item) => item.key)
+    assert.ok(scanKeys.includes(runTaskCardId('local', 'run_grace', 't_grace')))
+    assert.ok(scanKeys.includes(runTaskCardId('local', 'run_live', 't_live')))
+    assert.ok(scanKeys.includes(runTaskCardId('local', 'run_overdue', 't_overdue')))
+    assert.equal(scanKeys.includes(runTaskCardId('local', 'run_overdue_lost', 't_overdue_lost')), false)
+  })
+
+  test('cleanRunCards archives only historical/lost records, is idempotent, and lets changed tasks resurface', () => {
+    const { lostRun } = cndevLostCase()
+    const activeRun = run({
+      runId: 'run_active',
+      updatedAt: ago(5 * 60 * 1000),
+      workers: [worker({ dispatchId: 'ctx_active', taskId: 't_active', liveness: 'live', state: 'running' })],
+      tasks: [
+        task({
+          id: 't_active',
+          runId: 'run_active',
+          status: 'blocked',
+          result: '问题：仍然活跃？',
+          dispatchId: 'ctx_active',
+          updatedAt: ago(5 * 60 * 1000)
+        }),
+        task({
+          id: 't_done',
+          runId: 'run_active',
+          status: 'completed',
+          result: '完成',
+          dispatchId: 'ctx_done',
+          updatedAt: ago(30 * 60 * 1000)
+        })
+      ]
+    })
+    const { descriptors } = buildRunDescriptors([lostRun, activeRun], workspaces, projects, NOW)
+    const lostId = runTaskCardId('cndev', 'run_9058f29a5685', 'task_aa838ecafca2')
+    const doneId = runTaskCardId('local', 'run_active', 't_done')
+    const activeId = runTaskCardId('local', 'run_active', 't_active')
+    const lostDescriptor = descriptors.find((descriptor) => descriptor.id === lostId)!
+    const prevStore = {
+      version: 1 as const,
+      bootstrapped: true,
+      records: {
+        [lostId]: {
+          id: lostId,
+          bucket: 'review' as const,
+          fingerprint: 'legacy',
+          reviewSinceAt: NOW - DAY,
+          completedAt: null,
+          manualConfirmed: false,
+          manualReopenAt: null,
+          lastSeenAt: NOW
+        }
+      }
+    }
+
+    const cleaned = cleanRunCards(prevStore, descriptors, { now: NOW })
+    assert.ok(cleaned.cleanedIds.includes(lostId))
+    assert.ok(cleaned.cleanedIds.includes(doneId))
+    assert.equal(cleaned.cleanedIds.includes(activeId), false)
+    assert.equal(cleaned.store.records[lostId].bucket, 'done')
+    assert.equal(cleaned.store.records[lostId].dismissedAt, NOW)
+    assert.equal(cleaned.store.records[doneId].bucket, 'done')
+    assert.equal(cleaned.store.records[activeId], undefined)
+
+    // Second click has nothing left to clean.
+    const again = cleanRunCards(cleaned.store, descriptors, { now: NOW + 1000 })
+    assert.deepEqual(again.cleanedIds, [])
+
+    // Reconcile keeps cleaned history hidden instead of recreating a review card.
+    const after = reconcileRunCards(cleaned.store, descriptors, { now: NOW + 2000, bootstrapped: true })
+    assert.equal(after.store.records[lostId].bucket, 'done')
+    assert.equal(after.newlyInReview.some((card) => card.id === lostId), false)
+    assert.equal(after.cards.find((card) => card.id === lostId)?.bucket, 'done')
+
+    // Same task ID with new content/activity can still re-enter review later.
+    const resumedRun = run({
+      runId: 'run_9058f29a5685',
+      host: 'cndev',
+      hostName: 'cndev',
+      updatedAt: ago(2 * 60 * 1000),
+      workers: [
+        worker({
+          dispatchId: 'ctx_new',
+          taskId: 'task_aa838ecafca2',
+          state: 'running',
+          liveness: 'live',
+          updatedAt: ago(2 * 60 * 1000)
+        })
+      ],
+      tasks: [
+        task({
+          id: 'task_aa838ecafca2',
+          runId: 'run_9058f29a5685',
+          status: 'blocked',
+          result: '问题：新的阻塞内容？',
+          dispatchId: 'ctx_new',
+          updatedAt: ago(2 * 60 * 1000)
+        })
+      ]
+    })
+    const resumed = buildRunDescriptors([resumedRun], workspaces, projects, NOW)
+    assert.notEqual(
+      resumed.descriptors.find((descriptor) => descriptor.id === lostId)!.fingerprint,
+      lostDescriptor.fingerprint
+    )
+    const resurfaced = reconcileRunCards(cleaned.store, resumed.descriptors, { now: NOW + 3000 })
+    assert.equal(resurfaced.store.records[lostId].bucket, 'review')
+    assert.equal(resurfaced.store.records[lostId].dismissedAt, undefined)
+    assert.ok(resurfaced.newlyInReview.some((card) => card.id === lostId))
+  })
+})
+
 describe('message actionability', () => {
   const baseRun = run({
     tasks: [task({ id: 'task_1', status: 'dispatched' })],
@@ -455,7 +800,15 @@ describe('Run ticket descriptors and persistent state machine', () => {
     assert.equal(seeded.store.records[id].bucket, 'working')
 
     const blockedRun = run({
-      tasks: [task({ id: 't1', status: 'blocked', result: '问题：怎么办？', dispatchId: 'ctx_1' })],
+      tasks: [
+        task({
+          id: 't1',
+          status: 'blocked',
+          result: '问题：怎么办？',
+          dispatchId: 'ctx_1',
+          updatedAt: new Date(NOW).toISOString()
+        })
+      ],
       workers: [worker({ taskId: 't1', liveness: 'exited' })]
     })
     const step2 = buildRunDescriptors([blockedRun], workspaces, projects, NOW + 1000)

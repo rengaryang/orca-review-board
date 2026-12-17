@@ -3,13 +3,15 @@
 // (reassess question, replying to a message) call `orchestration send|reply`.
 import type { ReviewBucket, RawAgentState } from './protocol'
 
-export const PLUGIN_VERSION = '0.2.1'
+export const PLUGIN_VERSION = '0.2.2'
 export const SUPPORTED_SCHEMA_VERSION = 1
 export const PLUGIN_ENGINES = '>=1.4.248'
 export const MIN_ORCA_VERSION = '1.4.248'
 
 /** Old blocked/failed/cancelled/completed Run items are treated as history after this window. */
 export const RUN_HISTORY_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000
+/** A blocked/failed/overdue task whose execution window ended is archived after this short grace window. */
+export const RUN_LOST_GRACE_MS = 60 * 60 * 1000
 export const DEFAULT_INBOX_LIMIT = 100
 export const DEFAULT_DETAIL_RUNS_PER_HOST = 8
 export const RUN_METADATA_CACHE_TTL_MS = 5 * 60 * 1000
@@ -82,6 +84,25 @@ export interface WorkerView {
   workspace: string
   hostId: string
   updatedAt: string
+}
+
+/**
+ * True when the worker's execution window has ended/released, so a blocked or failed
+ * task can no longer be resumed by switching back to its terminal.
+ */
+export function workerWindowEnded(
+  worker: Pick<WorkerView, 'state' | 'liveness'> | undefined | null
+): boolean {
+  if (!worker) return false
+  const outcome = (worker.state || '').trim().toLowerCase()
+  const liveness = (worker.liveness || '').trim().toLowerCase()
+  return (
+    outcome === 'stopped' ||
+    outcome === 'failed' ||
+    liveness === 'exited' ||
+    liveness === 'released' ||
+    liveness === 'stopped'
+  )
 }
 
 export interface TaskView {
@@ -458,6 +479,8 @@ export interface RunCardRecord {
   manualConfirmed: boolean
   manualReopenAt: number | null
   lastSeenAt: number
+  /** Set by the explicit Clean action; keeps archived history hidden until its fingerprint changes. */
+  dismissedAt?: number | null
 }
 
 export interface PersistedRunStore {
@@ -498,6 +521,8 @@ export interface RunCardDescriptor {
   unread?: boolean
   messageType?: string
   workerTerminal?: string
+  /** True when a blocked/failed/overdue task's execution window has ended and it was auto-archived. */
+  lost?: boolean
   /** Desired bucket before applying persisted local confirmation / manual reopen state. */
   desiredBucket: ReviewBucket
   /** Resolved history items only become cards if the board already tracks them. */
